@@ -33,16 +33,14 @@ enum Step<T> {
  */
 class FloorState<T> {
 	/** About ten seconds at 60 frames per second. */
-	public static inline final MAX_WAIT_FRAMES = 600;
+	public static final MAX_WAIT_FRAMES:Int = 600;
 
 	public var phase(default, null):Phase<T> = Idle;
 
 	public function new() {}
 
 	/** True while the frame listener must run: only while waiting for a floor's data. */
-	public var listening(get, never):Bool;
-
-	function get_listening():Bool {
+	public function isListening():Bool {
 		return switch phase {
 			case Waiting(_, _): true;
 			case _: false;
@@ -50,9 +48,7 @@ class FloorState<T> {
 	}
 
 	/** The floor the rings belong to, or null when there is none. */
-	public var current(get, never):Null<T>;
-
-	function get_current():Null<T> {
+	public function currentFloor():Null<T> {
 		return switch phase {
 			case Idle: null;
 			case Waiting(floor, _): floor;
