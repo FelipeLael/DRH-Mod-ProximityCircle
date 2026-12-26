@@ -54,12 +54,14 @@ class TrapHud {
 	static final SCREENS_SWF:String = "Resources/Art2D/UI/db_UI_screens.swf";
 	static final MOD_SWF:String = "Resources/Art2D/Icons/Modifier/db_icons_modifier.swf";
 	static final TRAPS_SWF:String = "Resources/Art2D/Icons/Weapons/db_icons_weapon_traps.swf";
+	static final ITEMS_SWF:String = "Resources/Art2D/Icons/Items/db_icons_items.swf";
+	static final BUFF_SWF:String = "Resources/Art2D/Icons/Buff/db_icons_buff.swf";
 
 	static final SLOT_SYMS:Array<String> = ["inv_empty_slot_basic", "inv_empty_slot_rare", "inv_empty_slot_legendary"];
-	static final ICON_SWFS:Array<String> = [MOD_SWF, MOD_SWF, TRAPS_SWF, MOD_SWF, MOD_SWF, MOD_SWF, SCREENS_SWF];
+	static final ICON_SWFS:Array<String> = [BUFF_SWF, ITEMS_SWF, TRAPS_SWF, MOD_SWF, MOD_SWF, MOD_SWF, SCREENS_SWF];
 	static final ICON_SYMS:Array<String> = [
-		"icon_modifier_cover",
-		"icon_modifier_piercing",
+		"icon_buff_defense",
+		"db_items_keys_basic",
 		"weapon_mines_001",
 		"icon_modInfinite_deadlyDamage",
 		"icon_modInfinite_minibossMayhem",
@@ -159,9 +161,9 @@ class TrapHud {
 		root.addChild(onsetFlash); root.addChild(badgesLayer);
 		root.addChild(primaryLabelsLayer); root.addChild(metaLabelsLayer);
 
-		headerLabel = makeField(true, 13, 0xFFF3D6, CARD_WIDTH - 110, TextFormatAlign.LEFT, 18, 6);
+		headerLabel = makeField(true, 13, 0xFFF3D6, CARD_WIDTH - 110, TextFormatAlign.LEFT, 18, 8);
 		primaryLabelsLayer.addChild(headerLabel);
-		pillLabel = makeField(false, 10, 0xFFFFFF, 68, TextFormatAlign.CENTER, CARD_WIDTH - 86, 7);
+		pillLabel = makeField(false, 10, 0xFFFFFF, 68, TextFormatAlign.CENTER, CARD_WIDTH - 86, 9);
 		metaLabelsLayer.addChild(pillLabel);
 
 		for (i in 0...MAX_ROWS) {
@@ -269,7 +271,7 @@ class TrapHud {
 		if (alertIcon != null && alertIcon.parent != null) alertIcon.parent.removeChild(alertIcon);
 		icon.gotoAndStop(1);
 		fitCentered(icon, 16.0);
-		icon.x = icon.x + 22.0; icon.y = icon.y + 15.0;
+		icon.x = icon.x + 22.0; icon.y = icon.y + 16.5;
 		icon.visible = false; icon.mouseEnabled = false; icon.mouseChildren = false;
 		alertIcon = icon; alertIconPlaying = false;
 		root.addChild(icon);
@@ -541,7 +543,7 @@ class TrapHud {
 		} else {
 			fillGrad2(pg, 2, 2, CARD_WIDTH - 4, HEADER_H - 2, 7, CARD_HDR_0[cs], CARD_HDR_1[cs], 0.98, 1.4, hasDanger ? COL_INK_DANGER : COL_GOLD_RIM, 0.90);
 		}
-		fillGrad2(pg, CARD_WIDTH - 86, 6, 68, 17, 5, CARD_PILL_0[cs], CARD_PILL_1[cs], 0.98, 1.2,
+		fillGrad2(pg, CARD_WIDTH - 86, 9, 68, 16, 5, CARD_PILL_0[cs], CARD_PILL_1[cs], 0.98, 1.2,
 			hasDanger ? COL_INK_DANGER : (allCleared ? 0x523E29 : 0xC79844), 0.95);
 
 		var db = dangerBorder.graphics; db.clear();
