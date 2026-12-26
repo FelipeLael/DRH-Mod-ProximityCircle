@@ -4,8 +4,52 @@ package mods.proximity_circle;
 class EffectKind {
 	public static final DISARM:Int = 0; public static final GATE:Int = 1; public static final TRAP:Int = 2;
 	public static final AMBUSH:Int = 3; public static final BOSS:Int = 4; public static final COUNT:Int = 5;
-	public static function join(left:Int, right:Int):Int return left > right ? left : right;
+	public static function join(a:Int, b:Int):Int return a > b ? a : b;
 	public static function isBoss(kind:Int):Bool return kind >= BOSS;
+}
+
+class TierSpec {
+	public var kind:Int; public var color:UInt; public var pitch:Float; public var fraction:Float;
+	public var coreWidth:Float; public var inkWidth:Float; public var washWidth:Float;
+	public var teethCount:Int; public var teethDepth:Float;
+	public var inkAlpha:Float; public var coreAlpha:Float; public var accentColor:UInt; public var accentAlpha:Float;
+	public function new(kind:Int, color:UInt, pitch:Float, fraction:Float, coreWidth:Float, inkWidth:Float, washWidth:Float, teethCount:Int,
+			teethDepth:Float, inkAlpha:Float, coreAlpha:Float, accentColor:UInt, accentAlpha:Float) {
+		this.kind = kind; this.color = color; this.pitch = pitch; this.fraction = fraction;
+		this.coreWidth = coreWidth; this.inkWidth = inkWidth; this.washWidth = washWidth;
+		this.teethCount = teethCount; this.teethDepth = teethDepth;
+		this.inkAlpha = inkAlpha; this.coreAlpha = coreAlpha; this.accentColor = accentColor; this.accentAlpha = accentAlpha;
+	}
+}
+
+/** Shared palette and O(1) ring geometry table indexed by `EffectKind` (0..4). */
+class Tiers {
+	public static final COLOR_INK:UInt = 0x14110F; public static final COLOR_GATE:UInt = 0x6E9E9A;
+	public static final COLOR_TRAP:UInt = 0xC26B54; public static final COLOR_AMBUSH:UInt = 0xC99A4E;
+	public static final COLOR_BOSS:UInt = 0xA34E68; public static final COLOR_BOSS_ACCENT:UInt = 0xD4A94A;
+	public static final COLOR_INSIDE:UInt = 0xDF8556; public static final COLOR_ACTIVE:UInt = 0xD96248;
+	public static final COLOR_CLEARED:UInt = 0x8C877E; public static final COLOR_PROP_GLOW:UInt = 0xC9544D;
+	public static final COLOR_SHIMMER:UInt = 0xE8DFD1;
+
+	static final UTILITY_SPEC:TierSpec = new TierSpec(0, 0x6E9E9A, 14.0, 0.28, 1.7, 3.9, 0.0, 0, 0.0, 0.40, 0.60, 0x6E9E9A, 0.0);
+	public static final BY_KIND:Array<TierSpec> = [
+		UTILITY_SPEC, UTILITY_SPEC,
+		new TierSpec(2, 0xC26B54, 20.0, 0.50, 2.0, 4.4, 9.0, 0, 0.0, 0.46, 0.72, 0xC26B54, 0.0),
+		new TierSpec(3, 0xC99A4E, 26.0, 0.58, 2.2, 4.8, 10.0, 4, 7.5, 0.46, 0.74, 0xC99A4E, 0.72),
+		new TierSpec(4, 0xA34E68, 24.0, 0.72, 2.6, 5.4, 12.0, 4, 9.0, 0.50, 0.80, 0xD4A94A, 0.82)
+	];
+	public static function of(kind:Int):TierSpec return BY_KIND[kind < 0 ? 0 : (kind >= 5 ? 4 : kind)];
+}
+
+/** 3-number arithmetic descriptor for uniform dashed circles (`count`, angular `step`, dash `sweep`). */
+class DashPattern {
+	public static final MIN_DASHES:Int = 8; static final TWO_PI:Float = 6.283185307179586;
+	public var count:Int; public var step:Float; public var sweep:Float;
+	public function new(count:Int, step:Float, sweep:Float) { this.count = count; this.step = step; this.sweep = sweep; }
+	public static function fill(radius:Float, pitch:Float, fraction:Float, out:DashPattern):Void {
+		var raw = Math.round(TWO_PI * radius / pitch); var count = raw < MIN_DASHES ? MIN_DASHES : raw;
+		var step = TWO_PI / count; out.count = count; out.step = step; out.sweep = step * fraction;
+	}
 }
 
 /** GameMaster-derived NPC/Prop semantic metadata (single source of truth for names, roles, and flags). */
@@ -27,7 +71,6 @@ class NpcLookup {
 	var byConstant:Map<String, NpcMeta> = new Map();
 
 	public function new() {
-		// Seed abstract generator role tokens so Ring & Main share one role-lookup path without string ladders.
 		put("MINIBOSS", new NpcMeta("Mini-Boss", NpcMeta.MF_COMBATANT | NpcMeta.MF_BOSS, NpcMeta.ROLE_MINIBOSS));
 		put("BRUISER", new NpcMeta("Bruiser", NpcMeta.MF_COMBATANT, NpcMeta.ROLE_BRUISER));
 		put("FODDER", new NpcMeta("Fodder", NpcMeta.MF_COMBATANT, NpcMeta.ROLE_FODDER));
@@ -47,7 +90,7 @@ class NpcLookup {
 		return new NpcMeta(Ring.humanizeConstant(code), f, 0);
 	}
 
-	/** Builds exact typed & pre-cleaned metadata from DRH's `mGameMasterJson` (Npc + Prop + Attack + Weapon + DungeonEnemy). */
+	/** Builds exact typed & pre-cleaned metadata from DRH's `mGameMasterJson` (Npc + Prop + Attack + DungeonEnemy). */
 	public static function fromGameMasterJson(gm:Dynamic):NpcLookup {
 		var lookup = new NpcLookup();
 		if (gm == null) return lookup;
@@ -90,7 +133,7 @@ class NpcLookup {
 			var w1 = n.Weapon1 == null ? "" : Std.string(n.Weapon1); var snd = n.ActivateSound == null ? "" : Std.string(n.ActivateSound);
 			var da = n.DeathAttack == null ? "" : Std.string(n.DeathAttack); var a1 = n.Attack1 == null ? "" : Std.string(n.Attack1);
 			var bossFlag = isTruthy(n.IsBoss); var isCont = ct == "PROP" && sp == "CONTAINER";
-			var isComb = (ct == "ENEMY" && sp != "DOOR") || (ct == "BEAST" && sp != "TRAP") || (ct == "HERO" && bossFlag);
+			var isComb = (ct == "ENEMY" && sp != "DOOR" && sp != "TRAP") || (ct == "BEAST" && sp != "TRAP") || (ct == "HERO" && bossFlag);
 			var f = isCont ? NpcMeta.MF_PROP_CONTAINER : 0;
 			if (isComb) { f |= NpcMeta.MF_COMBATANT; if (bossFlag || isTruthy(n.HasHealthbar) || code.indexOf("BOSS") >= 0) f |= NpcMeta.MF_BOSS; }
 			if (isCont && da != "") {
@@ -100,8 +143,8 @@ class NpcLookup {
 			}
 			var isTrap = false;
 			if (sp == "TRIGGER" && snd != "") f |= NpcMeta.MF_IGNORED_SINK;
-			else if (w1 != "" && !isCont) { f |= NpcMeta.MF_ATTACK_TRAP; isTrap = true; }
-			else if (!isCont) f |= NpcMeta.MF_GATE_SINK;
+			else if (w1 != "" && !isCont && !isComb) { f |= NpcMeta.MF_ATTACK_TRAP; isTrap = true; }
+			else if (!isCont && !isComb) f |= NpcMeta.MF_GATE_SINK;
 
 			var displayName = rawName;
 			if (isTrap || isCont) {
@@ -148,22 +191,6 @@ class NpcLookup {
 	static function isTruthy(v:Dynamic):Bool return v == true || v == 1 || v == "1" || v == "true";
 }
 
-class LibraryObj {
-	public var id:String; public var type:String; public var constant:String;
-	public var x:Float; public var y:Float; public var radius:Float;
-	public var npcId:String; public var spawnConstant:String; public var maxSpawns:Int; public var triggerOnce:Bool;
-	public function new(id:String, type:String, constant:String, x:Float, y:Float, radius:Float, npcId:String, spawnConstant:String, maxSpawns:Int,
-			triggerOnce:Bool) {
-		this.id = id; this.type = type; this.constant = constant; this.x = x; this.y = y; this.radius = radius;
-		this.npcId = npcId; this.spawnConstant = spawnConstant; this.maxSpawns = maxSpawns; this.triggerOnce = triggerOnce;
-	}
-}
-
-class Link {
-	public var triggerId:String; public var triggerableId:String;
-	public function new(triggerId:String, triggerableId:String) { this.triggerId = triggerId; this.triggerableId = triggerableId; }
-}
-
 class TileInfo {
 	public var id:String; public var x:Int; public var y:Int;
 	public function new(id:String, x:Int, y:Int) { this.id = id; this.x = x; this.y = y; }
@@ -181,17 +208,65 @@ class TargetRef {
 	}
 }
 
-/** Compact per-tile compiled hazard (carries pre-packed `FloorRuntime.HF_*` flags directly). */
-class Outcome {
-	public var x:Float = 0.0; public var y:Float = 0.0; public var radius:Float = 0.0; public var constant:String = "";
-	public var summary:String; public var effect:Int; public var flags:Int;
+/** Unified floor hazard (both step-triggered rings and breakable/hit-triggered trap props) with stable object identity. */
+class Hazard {
+	public static final STATUS_ARMED:Int = 0; public static final STATUS_ACTIVE:Int = 1; public static final STATUS_CLEARED:Int = 2;
+	public static final HF_ONCE:Int = 1; public static final HF_ALL_HERO:Int = 2; public static final HF_HAS_GEN:Int = 4;
+	public static final HF_OPENS_GATE:Int = 8; public static final HF_SPAWN_TEXT:Int = 16;
+	public static final HF_PROP:Int = 32; public static final HF_PROP_HIT:Int = 64; public static final HF_UNLOCKS_GATE:Int = 128;
+	public static final HERO_TRIGGER_DELAY_MS:Int = 1500; public static final BROKEN_MEMORY_MS:Int = 6500;
+
+	public var isProp:Bool; public var x:Float; public var y:Float; public var radius:Float; public var radiusSq:Float;
+	public var effect:Int; public var flags:Int; public var constant:String;
+	public var summary:String; public var label:String; public var key:String;
 	public var generators:Array<SpawnRef>; public var targets:Array<TargetRef>;
-	public function new(summary:String, effect:Int, flags:Int, generators:Array<SpawnRef>, targets:Array<TargetRef>) {
-		this.summary = summary; this.effect = effect; this.flags = flags; this.generators = generators; this.targets = targets;
+
+	public var status:Int = 0; public var inside:Bool = false; public var hadHero:Bool = false;
+	public var hadSpawn:Bool = false; public var hadTarget:Bool = false; public var anyTransition:Bool = false;
+	public var enterMs:Int = 0; public var liveSpawns:Int = 0;
+	public var targetTotal:Int = 0; public var targetMatched:Int = 0;
+	public var propLive:Bool = false; public var propBrokenUntilMs:Int = 0;
+
+	public function new(isProp:Bool, x:Float, y:Float, radius:Float, effect:Int, flags:Int, constant:String, summary:String, label:String, key:String,
+			generators:Array<SpawnRef>, targets:Array<TargetRef>) {
+		this.isProp = isProp; this.x = x; this.y = y; this.radius = radius; this.radiusSq = radius * radius;
+		this.effect = effect; this.flags = flags; this.constant = constant;
+		this.summary = summary; this.label = label; this.key = key;
+		this.generators = generators; this.targets = targets;
 	}
-	public function place(x:Float, y:Float, radius:Float, constant:String, extraFlags:Int):Outcome {
-		this.x = x; this.y = y; this.radius = radius; this.constant = constant; this.flags = this.flags | extraFlags; return this;
+
+	public function has(bit:Int):Bool return (flags & bit) != 0;
+	public function isBrokenMemory(nowMs:Int):Bool return propBrokenUntilMs > 0 && nowMs < propBrokenUntilMs;
+
+	public function recomputeStatus(nowMs:Int):Bool {
+		var isOnce = has(HF_ONCE); var hasGen = has(HF_HAS_GEN);
+		var allMatched = targetTotal > 0 && targetMatched == targetTotal;
+		var next = STATUS_ARMED;
+		if (has(HF_UNLOCKS_GATE) && allMatched) next = STATUS_CLEARED;
+		else if (liveSpawns > 0) next = STATUS_ACTIVE;
+		else if (!isOnce && !hasGen) next = (targetTotal > 0 && (anyTransition || allMatched)) ? STATUS_ACTIVE : STATUS_ARMED;
+		else if (hadSpawn || hadTarget || (allMatched && (hadHero || (isOnce && !hasGen && has(HF_OPENS_GATE))))
+			|| (isOnce && hadHero && (!hasGen || nowMs - enterMs >= HERO_TRIGGER_DELAY_MS))) next = STATUS_CLEARED;
+		if (next == status) return false;
+		status = next; return true;
 	}
+
+	public function markPropLive(px:Float, py:Float):Void { x = px; y = py; propLive = true; propBrokenUntilMs = 0; }
+	public function markPropBroken(px:Float, py:Float, nowMs:Int):Void { x = px; y = py; propLive = false; status = STATUS_ACTIVE; propBrokenUntilMs = nowMs + BROKEN_MEMORY_MS; }
+
+	/** Clones this tile-local template into world coordinates `(tileX + x, tileY + y)`. */
+	public function instantiateAt(tileX:Float, tileY:Float, worldKey:String):Hazard {
+		var gens:Array<SpawnRef> = [];
+		for (i in 0...generators.length) { var g:SpawnRef = generators[i]; gens.push(new SpawnRef(tileX + g.x, tileY + g.y, g.spawnConstant)); }
+		var tgts:Array<TargetRef> = [];
+		for (i in 0...targets.length) { var t:TargetRef = targets[i]; tgts.push(new TargetRef(tileX + t.x, tileY + t.y, t.constant, t.expectedActive)); }
+		return new Hazard(isProp, tileX + x, tileY + y, radius, effect, flags, constant, summary, label, worldKey, gens, tgts);
+	}
+}
+
+private class SinkHit {
+	public var id:String; public var active:Int;
+	public function new(id:String, active:Int) { this.id = id; this.active = active; }
 }
 
 private class Clause {
@@ -203,235 +278,42 @@ private class Clause {
 	public function isSpawn():Bool return (flags & CF_SPAWN) != 0;
 }
 
-/** Reusable ephemeral per-tile 1D CSR trigger graph (`<= 184` nodes) with generation-stamped 2-bit parity BFS. */
-class TileGraph {
-	public static final NF_ZONE:Int = 1 << 0; public static final NF_WATCH:Int = 1 << 1;
-	public static final NF_LIFE_TRIG:Int = 1 << 2; public static final NF_DAMAGE_TRIG:Int = 1 << 3;
-	public static final NF_SUICIDE:Int = 1 << 4; public static final NF_TIMER:Int = 1 << 5;
-	public static final NF_GENERATOR:Int = 1 << 6; public static final NF_TRIGGERABLE:Int = 1 << 7;
-	public static final NF_EXPLODING_TARGET:Int = 1 << 8; public static final NF_PROP_CONTAINER:Int = 1 << 9;
-	public static final NF_ALL_HERO:Int = 1 << 10; public static final NF_PASS:Int = 1 << 11;
-	public static final NF_INVERT:Int = 1 << 12; public static final NF_SINK:Int = 1 << 13;
-
-	static final STATE_OFF:Int = 0; static final STATE_ON:Int = 1; static final STATE_TIMED_BIT:Int = 2;
-
-	public var nodeCount:Int = 0; public var objects:Array<LibraryObj> = [];
-	public var flags:Array<Int> = []; public var targetNpcIdx:Array<Int> = [];
-	public var fwdHead:Array<Int> = [0]; public var fwdEdges:Array<Int> = [];
-	public var lifeHead:Array<Int> = [0]; public var lifeEdges:Array<Int> = [];
-
-	var visitStamp:Array<Int> = []; var sinkStamp:Array<Int> = []; var bfsGen:Int = 0;
-	var hitNodes:Array<Int> = []; var hitCount:Int = 0;
-	var queueNode:Array<Int> = []; var queueState:Array<Int> = [];
-	var barrelSuicides:Array<Int> = []; var barrelTargets:Array<Int> = []; var barrelCount:Int = 0;
-	var chainedSuicides:Array<Int> = []; var chainedCount:Int = 0;
-
-	public function new() {}
-	static function isUnwiredDecor(t:String):Bool return t == "LEProp" || t == "LECollectable" || t == "LEHeroSpawnProp";
-	public function releaseObjects():Void objects.resize(0);
-
-	/** Parses ONLY a single placed tile's non-decor `LEObjects` and local links into this reusable scratchpad. */
-	public function loadTile(rawTile:Dynamic, linkHead:Map<String, Int>, linkDst:Array<String>, linkNext:Array<Int>, lookup:NpcLookup):Void {
-		objects.resize(0);
-		var idToNode = new Map<String, Int>(); var edgeFrom:Array<Int> = []; var edgeTo:Array<Int> = [];
-		var rawObjs:Array<Dynamic> = (rawTile == null || rawTile.LEObjects == null) ? [] : (rawTile.LEObjects : Array<Dynamic>);
-		for (oi in 0...rawObjs.length) {
-			var raw:Dynamic = rawObjs[oi];
-			if (raw == null || raw.id == null) continue;
-			var objType:String = raw.type == null ? "" : Std.string(raw.type);
-			var id:String = raw.id;
-			if (isUnwiredDecor(objType) || idToNode.exists(id)) continue;
-			idToNode.set(id, objects.length); objects.push(Ring.parseRawObject(raw, objType));
-		}
-		for (src in 0...objects.length) {
-			var li = linkHead.get(objects[src].id);
-			if (li == null) continue;
-			var idx:Int = li;
-			while (idx >= 0) {
-				var dst = idToNode.get(linkDst[idx]);
-				if (dst != null) { edgeFrom.push(src); edgeTo.push(dst); }
-				idx = linkNext[idx];
-			}
-		}
-		finalizeGraph(idToNode, edgeFrom, edgeTo, lookup);
-	}
-
-	public static function fromObjects(inputObjects:Array<LibraryObj>, links:Array<Link>, lookup:NpcLookup):TileGraph {
-		var graph = new TileGraph(); var idToNode = new Map<String, Int>(); var edgeFrom:Array<Int> = []; var edgeTo:Array<Int> = [];
-		for (i in 0...inputObjects.length) {
-			var obj:LibraryObj = inputObjects[i];
-			if (obj == null || obj.id == null || obj.id == "" || isUnwiredDecor(obj.type) || idToNode.exists(obj.id)) continue;
-			idToNode.set(obj.id, graph.objects.length); graph.objects.push(obj);
-		}
-		for (i in 0...links.length) {
-			var l:Link = links[i];
-			if (l == null || l.triggerId == null || l.triggerableId == null) continue;
-			var src = idToNode.get(l.triggerId); var dst = idToNode.get(l.triggerableId);
-			if (src != null && dst != null) { edgeFrom.push(src); edgeTo.push(dst); }
-		}
-		graph.finalizeGraph(idToNode, edgeFrom, edgeTo, lookup);
-		return graph;
-	}
-
-	static function buildCsr(count:Int, srcNodes:Array<Int>, dstNodes:Array<Int>, head:Array<Int>, edges:Array<Int>):Void {
-		var degree:Array<Int> = []; var cursor:Array<Int> = [];
-		for (node in 0...count) degree.push(0);
-		var edgeCount = srcNodes.length;
-		for (i in 0...edgeCount) { var src = srcNodes[i]; degree[src] = degree[src] + 1; }
-		head.resize(0); edges.resize(0); var offset = 0;
-		for (node in 0...count) { head.push(offset); cursor.push(offset); offset += degree[node]; }
-		head.push(offset);
-		for (i in 0...edgeCount) edges.push(0);
-		for (i in 0...edgeCount) { var src = srcNodes[i]; var pos = cursor[src]; edges[pos] = dstNodes[i]; cursor[src] = pos + 1; }
-	}
-
-	function finalizeGraph(idToNode:Map<String, Int>, edgeFrom:Array<Int>, edgeTo:Array<Int>, lookup:NpcLookup):Void {
-		nodeCount = objects.length; flags.resize(0); targetNpcIdx.resize(0);
-		var lifeNpc:Array<Int> = []; var lifeTrig:Array<Int> = [];
-		for (node in 0...nodeCount) {
-			var obj:LibraryObj = objects[node]; var objType = obj.type; var constant = obj.constant; var nf = 0;
-			var linkedNpc = obj.npcId != "" && idToNode.exists(obj.npcId) ? idToNode.get(obj.npcId) : -1;
-			if (objType == Ring.TYPE) {
-				if (constant == Ring.CONSTANT || constant == Ring.CONSTANT_ALL_HERO)
-					nf |= NF_ZONE | NF_PASS | (constant == Ring.CONSTANT_ALL_HERO ? NF_ALL_HERO : 0);
-				else if (constant == Ring.LIFE_TRIGGER) {
-					nf |= NF_LIFE_TRIG;
-					if (linkedNpc >= 0) { nf |= NF_WATCH; lifeNpc.push(linkedNpc); lifeTrig.push(node); }
-				} else if (constant == Ring.DAMAGE_TRIGGER && linkedNpc >= 0) nf |= NF_WATCH | NF_DAMAGE_TRIG;
-				else if (constant == Ring.SUICIDE) {
-					nf |= NF_SUICIDE | NF_SINK;
-					if (linkedNpc >= 0 && objects[linkedNpc].constant != "" && lookup.resolve(objects[linkedNpc].constant).has(NpcMeta.MF_EXPLODING))
-						nf |= NF_EXPLODING_TARGET;
-				} else if (constant == Ring.AUTO_TIMER || constant == Ring.ASYM_AUTO_TIMER) nf |= NF_TIMER | NF_PASS;
-			} else if (objType == Ring.GATE_TYPE) nf |= (constant == Ring.NOT_GATE ? NF_INVERT : NF_PASS);
-			else if (objType == Ring.GEN_TYPE || objType == Ring.GEN_DEAD_TYPE) nf |= NF_GENERATOR | NF_SINK;
-			else if (objType == Ring.NPC_TYPE) {
-				if (constant != "" && lookup.resolve(constant).has(NpcMeta.MF_PROP_CONTAINER)) nf |= NF_PROP_CONTAINER;
-			} else if (!Ring.isIgnoredSink(objType, constant, lookup)) {
-				nf |= NF_SINK | (objType == "LETriggerable" ? NF_TRIGGERABLE : 0);
-			}
-			flags.push(nf); targetNpcIdx.push(linkedNpc);
-		}
-		buildCsr(nodeCount, lifeNpc, lifeTrig, lifeHead, lifeEdges);
-		buildCsr(nodeCount, edgeFrom, edgeTo, fwdHead, fwdEdges);
-		while (visitStamp.length < nodeCount * 4) visitStamp.push(0);
-		while (sinkStamp.length < nodeCount * 2) sinkStamp.push(0);
-	}
-
-	static function writeSlot(buf:Array<Int>, idx:Int, val:Int):Int { if (idx < buf.length) buf[idx] = val else buf.push(val); return idx + 1; }
-	function enqueue(node:Int, state:Int, qLen:Int):Int { writeSlot(queueNode, qLen, node); return writeSlot(queueState, qLen, state); }
-
-	function markVisited(node:Int, state:Int):Bool {
-		var slot = node * 4 + state;
-		if (visitStamp[slot] == bfsGen) return false;
-		visitStamp[slot] = bfsGen; return true;
-	}
-
-	function recordSink(node:Int, active:Int):Void {
-		var base = node * 2;
-		if (sinkStamp[base + active] == bfsGen) return;
-		if (sinkStamp[base] != bfsGen && sinkStamp[base + 1] != bfsGen) hitCount = writeSlot(hitNodes, hitCount, node);
-		sinkStamp[base + active] = bfsGen;
-	}
-
-	public function sinkActive(node:Int):Int return sinkStamp[node * 2 + 1] == bfsGen ? 1 : 0;
-	public function hitNodeAt(idx:Int):Int return hitNodes[idx];
-
-	/** O(1)-reset generation-stamped 2-bit parity BFS over the tile's forward CSR graph. */
-	public function collectSinks(startNode:Int, startState:Int, onlyActivated:Bool):Int {
-		bfsGen = bfsGen + 1; hitCount = 0; barrelCount = 0; chainedCount = 0;
-		markVisited(startNode, startState);
-		var queueLen = enqueue(startNode, startState, 0); var head = 0;
-
-		while (head < queueLen) {
-			var cur = queueNode[head]; var state = queueState[head]; head++;
-			for (edge in fwdHead[cur]...fwdHead[cur + 1]) {
-				var neighbor = fwdEdges[edge]; var nFlags = flags[neighbor];
-				var nextState = (nFlags & NF_TIMER) != 0 ? (state | STATE_TIMED_BIT)
-					: ((nFlags & NF_INVERT) != 0 && (state & STATE_TIMED_BIT) == 0 ? (state ^ 1) : state);
-
-				if ((nFlags & (NF_PASS | NF_INVERT)) != 0 || (!onlyActivated && (nFlags & NF_LIFE_TRIG) != 0 && state == STATE_ON)) {
-					if (markVisited(neighbor, nextState)) queueLen = enqueue(neighbor, nextState, queueLen);
-				} else if ((nFlags & NF_SINK) != 0) {
-					var active = nextState & 1;
-					if ((nFlags & NF_SUICIDE) != 0) {
-						if (active != 1) continue;
-						var npcIdx = targetNpcIdx[neighbor];
-						if (npcIdx < 0 || objects[npcIdx].constant == "") continue;
-						var isExp = (nFlags & NF_EXPLODING_TARGET) != 0;
-						var lStart = lifeHead[npcIdx]; var lEnd = lifeHead[npcIdx + 1];
-						if (lStart < lEnd) {
-							for (le in lStart...lEnd) if (markVisited(lifeEdges[le], STATE_OFF)) queueLen = enqueue(lifeEdges[le], STATE_OFF, queueLen);
-							if (!isExp) chainedCount = writeSlot(chainedSuicides, chainedCount, neighbor);
-						} else if (!isExp) recordSink(neighbor, 1);
-						if (isExp && !onlyActivated) {
-							var seen = false;
-							for (i in 0...barrelCount) if (barrelTargets[i] == npcIdx) { seen = true; break; }
-							if (!seen) { writeSlot(barrelSuicides, barrelCount, neighbor); barrelCount = writeSlot(barrelTargets, barrelCount, npcIdx); }
-						}
-					} else if (!onlyActivated || active == 1) recordSink(neighbor, active);
-				}
-			}
-		}
-
-		// Keep remote or multi-barrel bomb traps; suppress single local self-fuses.
-		if (barrelCount > 0) {
-			var keep = barrelCount > 1;
-			if (!keep) {
-				var a:LibraryObj = objects[startNode]; var b:LibraryObj = objects[barrelTargets[0]];
-				var dx = a.x - b.x; var dy = a.y - b.y;
-				if (dx * dx + dy * dy > Ring.LOCAL_BARREL_FUSE_DIST_SQ) keep = true;
-			}
-			if (keep) for (i in 0...barrelCount) recordSink(barrelSuicides[i], 1);
-		}
-		if (hitCount == 0 && chainedCount > 0) for (i in 0...chainedCount) recordSink(chainedSuicides[i], 1);
-		return hitCount;
-	}
-}
-
-/** Lazy per-tile compiler cache: parses & compiles ONLY tiles placed on a floor using one tiny reusable `TileGraph`. */
+/** Lazy per-tile trigger-library compiler: parses & analyzes ONLY tiles placed on a floor. */
 class LibraryAnalysis {
-	static final EMPTY:Array<Outcome> = [];
+	static final EMPTY:Array<Hazard> = [];
 	public var json:Dynamic;
 	var rawTiles:Map<String, Dynamic> = new Map();
-	var linkHead:Map<String, Int> = new Map(); var linkDst:Array<String> = []; var linkNext:Array<Int> = [];
-	var tileCache:Map<String, Array<Outcome>> = new Map();
-	var scratch:TileGraph = new TileGraph();
+	var linksBySource:Map<String, Array<String>> = new Map();
+	var tileCache:Map<String, Array<Hazard>> = new Map();
 
 	public function new(json:Dynamic) {
 		this.json = json;
 		if (json == null) return;
 		var tiles:Array<Dynamic> = json.LETiles != null ? json.LETiles : [];
-		for (i in 0...tiles.length) {
-			var t:Dynamic = tiles[i];
-			if (t != null && t.id != null && !rawTiles.exists(t.id)) rawTiles.set(t.id, t);
-		}
+		for (i in 0...tiles.length) { var t:Dynamic = tiles[i]; if (t != null && t.id != null && !rawTiles.exists(t.id)) rawTiles.set(t.id, t); }
 		var links:Array<Dynamic> = json.LETriggers != null ? json.LETriggers : [];
 		for (i in 0...links.length) {
 			var l:Dynamic = links[i];
 			if (l == null || l.triggerId == null || l.triggerableId == null) continue;
-			var slot = linkDst.length; linkDst.push(l.triggerableId);
-			FloorRuntime.linkPush(linkHead, linkNext, l.triggerId, slot);
+			var src:String = l.triggerId; var list = linksBySource.get(src);
+			if (list == null) { list = []; linksBySource.set(src, list); }
+			list.push(l.triggerableId);
 		}
 	}
 
-	public static function fromGraph(graph:TileGraph, lookup:NpcLookup, tileId:String = "default"):LibraryAnalysis {
-		var a = new LibraryAnalysis(null); a.tileCache.set(tileId, Ring.compileTileGraph(graph, lookup)); return a;
-	}
-
-	public function getTile(tileId:String, lookup:NpcLookup):Array<Outcome> {
+	public function getTile(tileId:String, lookup:NpcLookup):Array<Hazard> {
 		if (tileId == null) return EMPTY;
 		var cached = tileCache.get(tileId);
 		if (cached != null) return cached;
 		var rawTile = rawTiles.get(tileId);
 		if (rawTile == null) { tileCache.set(tileId, EMPTY); return EMPTY; }
-		scratch.loadTile(rawTile, linkHead, linkDst, linkNext, lookup);
-		var defs = scratch.nodeCount > 0 ? Ring.compileTileGraph(scratch, lookup) : EMPTY;
-		scratch.releaseObjects(); tileCache.set(tileId, defs); return defs;
+		var defs = Ring.analyzeTile(rawTile, linksBySource, lookup);
+		tileCache.set(tileId, defs);
+		return defs;
 	}
 }
 
-/** Cold-path trigger graph analyzer and GameMaster-driven `EffectKind` classifier. */
+/** Cold-path per-tile 2-phase parity BFS analyzer, GameMaster normalizer, and floor hazard builder. */
 class Ring {
 	public static final TYPE:String = "LETrigger"; public static final NPC_TYPE:String = "LENPC";
 	public static final GEN_TYPE:String = "LENPCGenerator"; public static final GEN_DEAD_TYPE:String = "LENPCGeneratorWithAllSpawnsDeadTrigger";
@@ -441,76 +323,244 @@ class Ring {
 	public static final NOT_GATE:String = "NOT_GATE"; public static final AUTO_TIMER:String = "AUTO_TIMER_TRIGGER";
 	public static final ASYM_AUTO_TIMER:String = "ASYM_AUTO_TIMER_TRIGGER"; public static final LOCAL_BARREL_FUSE_DIST_SQ:Float = 2025.0;
 
-	public static function parseRawObject(raw:Dynamic, objType:String):LibraryObj {
-		var maxSpawns:Int = (raw.maxSpawns != null && raw.maxSpawns > 0) ? Std.int(raw.maxSpawns) : 1;
-		return new LibraryObj(raw.id == null ? "" : Std.string(raw.id), objType, raw.constant == null ? "" : Std.string(raw.constant),
-			safeFloat(raw.x), safeFloat(raw.y), safeFloat(raw.radius), raw.npcId == null ? "" : Std.string(raw.npcId),
-			raw.spawnConstant == null ? "" : Std.string(raw.spawnConstant), maxSpawns, raw.triggerOnce == true);
-	}
-
 	public static function prepareLibrary(json:Dynamic, _:Null<NpcLookup> = null):LibraryAnalysis return new LibraryAnalysis(json);
 
-	/** Compiles one tile's ephemeral `TileGraph` into compact placed `Outcome`s (rings + deduplicated props). */
-	public static function compileTileGraph(graph:TileGraph, lookup:NpcLookup):Array<Outcome> {
-		var defs:Array<Outcome> = []; var propSlotByNode:Array<Int> = [];
-		for (i in 0...graph.nodeCount) propSlotByNode.push(-1);
+	/** Builds world-space `Hazard`s (rings first, then props), reusing matching existing instances across secret-room reveals. */
+	public static function buildFloor(tiles:Array<TileInfo>, analysis:LibraryAnalysis, lookup:NpcLookup, existing:Null<Array<Hazard>> = null):Array<Hazard> {
+		var oldByKey = new Map<String, Array<Hazard>>();
+		if (existing != null) {
+			var prevList:Array<Hazard> = existing;
+			for (i in 0...prevList.length) {
+				var h:Hazard = prevList[i]; var bk = (h.isProp ? "P|" : "R|") + h.key;
+				var bucket = oldByKey.get(bk);
+				if (bucket == null) { bucket = []; oldByKey.set(bk, bucket); }
+				bucket.push(h);
+			}
+		}
+		var out:Array<Hazard> = [];
+		for (pass in 0...2) {
+			var wantProp = pass == 1;
+			for (ti in 0...tiles.length) {
+				var tile:TileInfo = tiles[ti];
+				if (tile == null || tile.id == null) continue;
+				var defs:Array<Hazard> = analysis.getTile(tile.id, lookup);
+				var tx:Float = tile.x; var ty:Float = tile.y;
+				for (di in 0...defs.length) {
+					var tmpl:Hazard = defs[di];
+					if (tmpl.isProp != wantProp) continue;
+					var wx = tx + tmpl.x; var wy = ty + tmpl.y;
+					var wKey = wantProp ? posKey(tmpl.constant, wx, wy) : ringKey(wx, wy, tmpl.radius, tmpl.summary);
+					var reused:Null<Hazard> = null;
+					var bucket = oldByKey.get((wantProp ? "P|" : "R|") + wKey);
+					if (bucket != null && bucket.length > 0) reused = bucket.shift();
+					out.push(reused != null ? reused : tmpl.instantiateAt(tx, ty, wKey));
+				}
+			}
+		}
+		return out;
+	}
 
-		for (node in 0...graph.nodeCount) {
-			var nFlags = graph.flags[node];
-			if ((nFlags & TileGraph.NF_ZONE) != 0) {
-				var obj:LibraryObj = graph.objects[node];
-				if (obj.radius <= 0.0) continue;
-				var hits = graph.collectSinks(node, 1, false);
-				if (hits > 0) defs.push(summarizeHits(graph, hits, lookup).place(obj.x, obj.y, obj.radius, "",
-					(obj.triggerOnce ? FloorRuntime.HF_ONCE : 0) | ((nFlags & TileGraph.NF_ALL_HERO) != 0 ? FloorRuntime.HF_ALL_HERO : 0)));
-			} else if ((nFlags & TileGraph.NF_WATCH) != 0) {
-				var isDmg = (nFlags & TileGraph.NF_DAMAGE_TRIG) != 0;
-				var hits = graph.collectSinks(node, isDmg ? 1 : 0, true);
-				if (hits == 0) continue;
-				var npcIdx = graph.targetNpcIdx[node];
-				if (npcIdx < 0 || (graph.flags[npcIdx] & TileGraph.NF_PROP_CONTAINER) == 0) continue;
-				var npcObj:LibraryObj = graph.objects[npcIdx];
-				if (npcObj.constant == "") continue;
-				var out = summarizeHits(graph, hits, lookup).place(npcObj.x, npcObj.y, 0.0, npcObj.constant,
-					FloorRuntime.HF_PROP | (isDmg ? FloorRuntime.HF_PROP_HIT : 0));
-				var exSlot = propSlotByNode[npcIdx];
-				if (exSlot < 0) { propSlotByNode[npcIdx] = defs.length; defs.push(out); }
+	/** Analyzes one tile's non-decor objects using plain maps and 2-phase parity BFS. */
+	public static function analyzeTile(rawTile:Dynamic, linksBySource:Map<String, Array<String>>, lookup:NpcLookup):Array<Hazard> {
+		var rawObjs:Array<Dynamic> = (rawTile == null || rawTile.LEObjects == null) ? [] : (rawTile.LEObjects : Array<Dynamic>);
+		var objs = new Map<String, Dynamic>(); var order:Array<String> = [];
+		var lifeByNpc = new Map<String, Array<String>>();
+		for (i in 0...rawObjs.length) {
+			var o:Dynamic = rawObjs[i];
+			if (o == null || o.id == null) continue;
+			var tp = strOf(o.type); var id:String = o.id;
+			if (tp == "LEProp" || tp == "LECollectable" || tp == "LEHeroSpawnProp" || objs.exists(id)) continue;
+			objs.set(id, o); order.push(id);
+			if (tp == TYPE && strOf(o.constant) == LIFE_TRIGGER && o.npcId != null && o.npcId != "") {
+				var nid:String = o.npcId; var arr = lifeByNpc.get(nid);
+				if (arr == null) { arr = []; lifeByNpc.set(nid, arr); }
+				arr.push(id);
+			}
+		}
+		// Detect Arena Gauntlet lock-until-dead AND_GATE latches: NOT(dead_gen) -> AND_GATE.
+		var notFromDead = new Map<String, Bool>(); var lockLatches = new Map<String, Bool>();
+		for (i in 0...order.length) {
+			var sid = order[i]; var so:Dynamic = objs.get(sid);
+			if (strOf(so.type) != GEN_DEAD_TYPE) continue;
+			var rawOuts = linksBySource.get(sid);
+			if (rawOuts == null) continue;
+			var outs:Array<String> = rawOuts;
+			for (j in 0...outs.length) {
+				var dst:Dynamic = objs.get(outs[j]);
+				if (dst != null && strOf(dst.type) == GATE_TYPE && strOf(dst.constant) == NOT_GATE) notFromDead.set(outs[j], true);
+			}
+		}
+		for (nid in notFromDead.keys()) {
+			var rawOuts = linksBySource.get(nid);
+			if (rawOuts == null) continue;
+			var outs:Array<String> = rawOuts;
+			for (j in 0...outs.length) {
+				var dst:Dynamic = objs.get(outs[j]);
+				if (dst != null && strOf(dst.type) == GATE_TYPE && strOf(dst.constant) == "AND_GATE") lockLatches.set(outs[j], true);
+			}
+		}
+
+		var defs:Array<Hazard> = []; var propIdxByNpc = new Map<String, Int>();
+		for (i in 0...order.length) {
+			var id = order[i]; var o:Dynamic = objs.get(id);
+			var tp = strOf(o.type); var co = strOf(o.constant);
+			if (tp != TYPE) continue;
+			if (co == CONSTANT || co == CONSTANT_ALL_HERO) {
+				var r = safeFloat(o.radius);
+				if (r <= 0.0) continue;
+				var hits = collectSinks(id, 1, false, objs, linksBySource, lifeByNpc, lockLatches, lookup);
+				if (hits.length == 0) continue;
+				var allHero = co == CONSTANT_ALL_HERO;
+				var extra = (o.triggerOnce == true ? Hazard.HF_ONCE : 0) | (allHero ? Hazard.HF_ALL_HERO : 0);
+				defs.push(summarizeHits(hits, false, safeFloat(o.x), safeFloat(o.y), r, "", allHero ? "Floor Ring (All Hero)" : "Floor Ring",
+					extra, objs, linksBySource, lifeByNpc, lockLatches, lookup));
+			} else if (co == LIFE_TRIGGER || co == DAMAGE_TRIGGER) {
+				var nid = strOf(o.npcId); var npc:Dynamic = nid == "" ? null : objs.get(nid);
+				if (npc == null || strOf(npc.type) != NPC_TYPE) continue;
+				var npcConst = strOf(npc.constant);
+				if (npcConst == "" || !lookup.resolve(npcConst).has(NpcMeta.MF_PROP_CONTAINER)) continue;
+				var isDmg = co == DAMAGE_TRIGGER;
+				var hits = collectSinks(id, isDmg ? 1 : 0, true, objs, linksBySource, lifeByNpc, lockLatches, lookup);
+				if (hits.length == 0) continue;
+				var prop = summarizeHits(hits, true, safeFloat(npc.x), safeFloat(npc.y), 0.0, npcConst, lookup.resolve(npcConst).name,
+					Hazard.HF_PROP | (isDmg ? Hazard.HF_PROP_HIT : 0), objs, linksBySource, lifeByNpc, lockLatches, lookup);
+				var prevIdx = propIdxByNpc.get(nid);
+				if (prevIdx == null) { propIdxByNpc.set(nid, defs.length); defs.push(prop); }
 				else {
-					var ex:Outcome = defs[exSlot];
-					if ((isDmg && (ex.flags & FloorRuntime.HF_PROP_HIT) == 0) || out.effect > ex.effect) defs[exSlot] = out;
+					var ex:Hazard = defs[prevIdx];
+					if ((isDmg && !ex.has(Hazard.HF_PROP_HIT)) || prop.effect > ex.effect) defs[prevIdx] = prop;
 				}
 			}
 		}
 		return defs;
 	}
 
-	static function summarizeHits(graph:TileGraph, hitCount:Int, lookup:NpcLookup):Outcome {
+	static function recordSink(sid:String, act:Int, sinkState:Map<String, Int>, sinkOrder:Array<String>):Void {
+		var cur = sinkState.get(sid);
+		if (cur == null) { sinkOrder.push(sid); sinkState.set(sid, act); } else if (act == 1 && cur == 0) sinkState.set(sid, 1);
+	}
+
+	static function pushVisit(nid:String, st:Int, visited:Map<String, Bool>, qIds:Array<String>, qStates:Array<Int>):Void {
+		var k = nid + ":" + st;
+		if (!visited.exists(k)) { visited.set(k, true); qIds.push(nid); qStates.push(st); }
+	}
+
+	/** 2-bit parity BFS (`bit0 = active`, `bit1 = timer-oscillating`) over one tile's wiring graph. */
+	static function collectSinks(startId:String, startState:Int, onlyActivated:Bool, objs:Map<String, Dynamic>,
+			linksBySource:Map<String, Array<String>>, lifeByNpc:Map<String, Array<String>>, lockLatches:Map<String, Bool>,
+			lookup:NpcLookup):Array<SinkHit> {
+		var visited = new Map<String, Bool>(); var sinkState = new Map<String, Int>(); var sinkOrder:Array<String> = [];
+		var qIds:Array<String> = [startId]; var qStates:Array<Int> = [startState]; var head = 0;
+		visited.set(startId + ":" + startState, true);
+		var barrelSuicides:Array<String> = []; var barrelTargets = new Map<String, Bool>(); var chainedSuicides:Array<String> = [];
+
+		while (head < qIds.length) {
+			var cur = qIds[head]; var st = qStates[head]; head++;
+			var rawOuts = linksBySource.get(cur);
+			if (rawOuts == null) continue;
+			var outs:Array<String> = rawOuts;
+			for (i in 0...outs.length) {
+				var nb = outs[i]; var no:Dynamic = objs.get(nb);
+				if (no == null) continue;
+				var tp = strOf(no.type); var co = strOf(no.constant);
+				var isTimer = tp == TYPE && (co == AUTO_TIMER || co == ASYM_AUTO_TIMER);
+				var isInv = (tp == GATE_TYPE && co == NOT_GATE) || lockLatches.exists(nb);
+				var nextSt = isTimer ? (st | 2) : (isInv && (st & 2) == 0 ? (st ^ 1) : st);
+
+				if (isTimer || tp == GATE_TYPE || (tp == TYPE && (co == CONSTANT || co == CONSTANT_ALL_HERO))
+					|| (!onlyActivated && tp == TYPE && co == LIFE_TRIGGER && st == 1)) {
+					pushVisit(nb, nextSt, visited, qIds, qStates);
+				} else if (tp == TYPE && co == SUICIDE) {
+					if ((nextSt & 1) != 1) continue;
+					var nid = strOf(no.npcId); var npc:Dynamic = nid == "" ? null : objs.get(nid);
+					if (npc == null || strOf(npc.constant) == "") continue;
+					var isExp = lookup.resolve(strOf(npc.constant)).has(NpcMeta.MF_EXPLODING);
+					var rawLives = lifeByNpc.get(nid);
+					if (rawLives != null && rawLives.length > 0) {
+						var lives:Array<String> = rawLives;
+						for (li in 0...lives.length) pushVisit(lives[li], 0, visited, qIds, qStates);
+						if (!isExp) chainedSuicides.push(nb);
+					} else if (!isExp) recordSink(nb, 1, sinkState, sinkOrder);
+					if (isExp && !onlyActivated && !barrelTargets.exists(nid)) { barrelTargets.set(nid, true); barrelSuicides.push(nb); }
+				} else if (tp == GEN_TYPE || tp == GEN_DEAD_TYPE || (tp != TYPE && tp != NPC_TYPE && !isIgnoredSink(tp, co, lookup))) {
+					var act = nextSt & 1;
+					if (!onlyActivated || act == 1) recordSink(nb, act, sinkState, sinkOrder);
+				}
+			}
+		}
+
+		if (barrelSuicides.length > 0) {
+			var keep = barrelSuicides.length > 1;
+			if (!keep) {
+				var a:Dynamic = objs.get(startId); var s0:Dynamic = objs.get(barrelSuicides[0]);
+				var b:Dynamic = objs.get(strOf(s0.npcId));
+				var dx = safeFloat(a.x) - safeFloat(b.x); var dy = safeFloat(a.y) - safeFloat(b.y);
+				if (dx * dx + dy * dy > LOCAL_BARREL_FUSE_DIST_SQ) keep = true;
+			}
+			if (keep) for (i in 0...barrelSuicides.length) recordSink(barrelSuicides[i], 1, sinkState, sinkOrder);
+		}
+		if (sinkOrder.length == 0 && chainedSuicides.length > 0) for (i in 0...chainedSuicides.length) recordSink(chainedSuicides[i], 1, sinkState, sinkOrder);
+		var hits:Array<SinkHit> = [];
+		for (i in 0...sinkOrder.length) { var sid = sinkOrder[i]; hits.push(new SinkHit(sid, sinkState.get(sid))); }
+		return hits;
+	}
+
+	/** Combines Phase 1 sinks with Phase 2 (`LENPCGeneratorWithAllSpawnsDeadTrigger` -> Gate) into one `Hazard`. */
+	static function summarizeHits(p1Hits:Array<SinkHit>, isProp:Bool, x:Float, y:Float, radius:Float, constant:String, label:String, extraFlags:Int,
+			objs:Map<String, Dynamic>, linksBySource:Map<String, Array<String>>, lifeByNpc:Map<String, Array<String>>, lockLatches:Map<String, Bool>,
+			lookup:NpcLookup):Hazard {
+		var p1Locked = new Map<String, Bool>();
+		for (hi in 0...p1Hits.length) if (p1Hits[hi].active == 1) p1Locked.set(p1Hits[hi].id, true);
+		var gateGenSet = new Map<String, Bool>(); var unlockTargets:Array<TargetRef> = []; var seenUnlock = new Map<String, Bool>();
+		var hasGateUnlock = false;
+		if (!isProp) {
+			for (hi in 0...p1Hits.length) {
+				var h:SinkHit = p1Hits[hi]; var go:Dynamic = objs.get(h.id);
+				if (h.active != 1 || strOf(go.type) != GEN_DEAD_TYPE || strOf(go.spawnConstant) == "") continue;
+				var p2 = collectSinks(h.id, 1, false, objs, linksBySource, lifeByNpc, lockLatches, lookup);
+				var opensGate = false;
+				for (pi in 0...p2.length) {
+					var s:SinkHit = p2[pi]; if (s.active != 0) continue;
+					var so:Dynamic = objs.get(s.id); var sc = strOf(so.constant); var sm = lookup.resolve(sc);
+					if (sm.has(NpcMeta.MF_GATE_SINK) || sm.has(NpcMeta.MF_WALL_SINK)) {
+						opensGate = true;
+						if (strOf(so.type) == "LETriggerable" && sc != "" && !p1Locked.exists(s.id) && !seenUnlock.exists(s.id)) {
+							seenUnlock.set(s.id, true); unlockTargets.push(new TargetRef(safeFloat(so.x), safeFloat(so.y), sc, 0));
+						}
+					}
+				}
+				if (opensGate) { gateGenSet.set(h.id, true); hasGateUnlock = true; }
+			}
+		}
+
 		var clauses:Array<Clause> = []; var generators:Array<SpawnRef> = []; var targets:Array<TargetRef> = [];
 		var maxEffect = -1; var allOpenGate = true; var hasNonGen = false; var hasSpawnText = false;
 
-		for (hi in 0...hitCount) {
-			var node = graph.hitNodeAt(hi); var active = graph.sinkActive(node);
-			var obj:LibraryObj = graph.objects[node]; var nFlags = graph.flags[node];
-			if ((nFlags & TileGraph.NF_GENERATOR) != 0 && obj.spawnConstant != "") {
-				if (active == 0) continue;
+		for (hi in 0...p1Hits.length) {
+			var h:SinkHit = p1Hits[hi]; var obj:Dynamic = objs.get(h.id); var tp = strOf(obj.type);
+			if ((tp == GEN_TYPE || tp == GEN_DEAD_TYPE) && strOf(obj.spawnConstant) != "") {
+				if (h.active == 0) continue;
 				allOpenGate = false;
-				var sc = obj.spawnConstant; var cnt = obj.maxSpawns > 0 ? obj.maxSpawns : 1;
-				generators.push(new SpawnRef(obj.x, obj.y, sc));
+				var sc = strOf(obj.spawnConstant); var cnt:Int = (obj.maxSpawns != null && obj.maxSpawns > 0) ? Std.int(obj.maxSpawns) : 1;
+				var isReq = !hasGateUnlock || gateGenSet.exists(h.id);
+				if (isReq) generators.push(new SpawnRef(safeFloat(obj.x), safeFloat(obj.y), sc));
+				var c = makeSpawnClause(sc, cnt, lookup);
+				maxEffect = maxEffect < 0 ? c.effect : EffectKind.join(maxEffect, c.effect); hasSpawnText = true;
+				if (!isReq) continue;
 				var exIdx = findClause(clauses, sc, true);
-				if (exIdx >= 0) { var ex:Clause = clauses[exIdx]; ex.count = ex.count + cnt; }
-				else {
-					var c = makeSpawnClause(sc, cnt, lookup); clauses.push(c);
-					maxEffect = maxEffect < 0 ? c.effect : EffectKind.join(maxEffect, c.effect); hasSpawnText = true;
-				}
+				if (exIdx >= 0) { var ex:Clause = clauses[exIdx]; ex.count = ex.count + cnt; } else clauses.push(c);
 			} else {
+				var c = makeNonGenClause(obj, h.active, objs, lookup);
+				if (hasGateUnlock && (c.flags & Clause.CF_OPENS_GATE) != 0) continue;
 				hasNonGen = true;
-				var c = makeNonGenClause(graph, node, active, lookup);
 				maxEffect = maxEffect < 0 ? c.effect : EffectKind.join(maxEffect, c.effect);
 				if ((c.flags & Clause.CF_OPENS_GATE) == 0) allOpenGate = false;
 				if (findClause(clauses, c.label, false) < 0) clauses.push(c);
-				if ((nFlags & TileGraph.NF_TRIGGERABLE) != 0 && obj.constant != "") targets.push(new TargetRef(obj.x, obj.y, obj.constant, active));
+				var oc = strOf(obj.constant);
+				if (!hasGateUnlock && tp == "LETriggerable" && oc != "") targets.push(new TargetRef(safeFloat(obj.x), safeFloat(obj.y), oc, h.active));
 			}
 		}
+		if (hasGateUnlock) targets = unlockTargets;
 
 		for (i in 1...clauses.length) {
 			var cur:Clause = clauses[i]; var j = i - 1;
@@ -519,25 +569,28 @@ class Ring {
 		}
 		var spawnParts:Array<String> = [];
 		for (i in 0...clauses.length) {
-			var c:Clause = clauses[i];
-			if (!c.isSpawn()) continue;
+			var c:Clause = clauses[i]; if (!c.isSpawn()) continue;
 			if (c.effect == EffectKind.GATE) spawnParts.push(c.count > 1 ? c.count + "x Loot Chest" : "Loot Chest");
 			else if (c.effect == EffectKind.BOSS) {
-				spawnParts.push((c.key == "MINIBOSS" || c.label == "") ? (c.count > 1 ? c.count + "x Mini-Boss" : "Mini-Boss")
-					: (c.count > 1 ? "BOSS: " + c.count + "x " + c.label : "BOSS: " + c.label));
+				if (c.key == "MINIBOSS" || c.label == "") spawnParts.push(c.count > 1 ? c.count + "x Mini-Boss" : "Mini-Boss");
+				else spawnParts.push((hasGateUnlock ? "" : "BOSS: ") + (c.count > 1 ? c.count + "x " : "") + c.label);
 			} else spawnParts.push((c.count > 1 ? c.count + "x " : "") + c.label);
 		}
 		var combined:Array<String> = [];
-		if (spawnParts.length > 0) combined.push(spawnParts.length > 1 ? (spawnParts[0] + " + " + spawnParts[1]) : spawnParts[0]);
+		if (spawnParts.length > 0) {
+			var spText = spawnParts.length > 1 ? (spawnParts[0] + " + " + spawnParts[1]) : spawnParts[0];
+			combined.push(hasGateUnlock ? ("Kill " + spText + " -> Gate") : spText);
+		}
 		for (i in 0...clauses.length) {
 			if (combined.length >= 2) break;
 			var c:Clause = clauses[i];
 			if (!c.isSpawn() && (spawnParts.length == 0 || (c.flags & Clause.CF_SECONDARY) == 0)) combined.push(c.label);
 		}
-		var oFlags = (generators.length > 0 ? FloorRuntime.HF_HAS_GEN : 0)
-			| (hasNonGen && generators.length == 0 && allOpenGate ? FloorRuntime.HF_OPENS_GATE : 0)
-			| (hasSpawnText ? FloorRuntime.HF_SPAWN_TEXT : 0);
-		return new Outcome(combined.length > 0 ? combined.join(" + ") : "Trap Trigger", maxEffect >= 0 ? maxEffect : EffectKind.GATE, oFlags, generators, targets);
+		var flags = extraFlags | (generators.length > 0 ? Hazard.HF_HAS_GEN : 0)
+			| (hasNonGen && generators.length == 0 && allOpenGate ? Hazard.HF_OPENS_GATE : 0)
+			| (hasGateUnlock ? Hazard.HF_UNLOCKS_GATE : 0) | (hasSpawnText ? Hazard.HF_SPAWN_TEXT : 0);
+		return new Hazard(isProp, x, y, radius, maxEffect >= 0 ? maxEffect : EffectKind.GATE, flags, constant,
+			combined.length > 0 ? combined.join(" + ") : "Trap Trigger", label, "", generators, targets);
 	}
 
 	static function findClause(clauses:Array<Clause>, key:String, isSpawn:Bool):Int {
@@ -562,17 +615,19 @@ class Ring {
 
 	static function nonGenClause(label:String, effect:Int, flags:Int = 0):Clause return new Clause(label, label, effect, 0, 1, flags);
 
-	static function makeNonGenClause(graph:TileGraph, node:Int, active:Int, lookup:NpcLookup):Clause {
-		var nFlags = graph.flags[node];
-		if ((nFlags & TileGraph.NF_SUICIDE) != 0)
-			return (nFlags & TileGraph.NF_EXPLODING_TARGET) != 0 ? nonGenClause("Exploding Barrels", EffectKind.TRAP)
-				: nonGenClause("Breaks Wall/Cage", EffectKind.GATE, Clause.CF_SECONDARY);
-		var constant = graph.objects[node].constant; var upper = constant.toUpperCase();
+	static function makeNonGenClause(obj:Dynamic, active:Int, objs:Map<String, Dynamic>, lookup:NpcLookup):Clause {
+		var tp = strOf(obj.type); var co = strOf(obj.constant);
+		if (tp == TYPE && co == SUICIDE) {
+			var npc:Dynamic = objs.get(strOf(obj.npcId));
+			var isExp = npc != null && lookup.resolve(strOf(npc.constant)).has(NpcMeta.MF_EXPLODING);
+			return isExp ? nonGenClause("Exploding Barrels", EffectKind.TRAP) : nonGenClause("Breaks Wall/Cage", EffectKind.GATE, Clause.CF_SECONDARY);
+		}
+		var upper = co.toUpperCase();
 		if (upper.indexOf("FLOOR_FAILURE") >= 0) return nonGenClause("Mission Failure", EffectKind.BOSS);
 		if (upper.indexOf("FLOOR_COMPLETE") >= 0 || upper.indexOf("FLOOR_COMPLETION") >= 0) return nonGenClause("Completes Floor", EffectKind.GATE);
 		if (upper.indexOf("FLOOR_KILL_ALL") >= 0) return nonGenClause("Clears Enemies", EffectKind.GATE);
 
-		var meta = lookup.resolve(constant);
+		var meta = lookup.resolve(co);
 		if (meta.has(NpcMeta.MF_WALL_SINK)) return nonGenClause(active == 0 ? "Opens Wall" : "Raises Wall", EffectKind.GATE, active == 0 ? Clause.CF_OPENS_GATE : 0);
 		if (meta.has(NpcMeta.MF_GATE_SINK)) return nonGenClause(active == 0 ? "Opens Gate" : "Locks Gate", EffectKind.GATE, active == 0 ? Clause.CF_OPENS_GATE : 0);
 		if (active == 0) return nonGenClause("Disarms Trap", EffectKind.DISARM);
@@ -586,7 +641,7 @@ class Ring {
 		return code != "" && lookup.resolve(code).has(NpcMeta.MF_IGNORED_SINK);
 	}
 
-	/** Zero-hardcoding display-name normalizer using camelCase, adjacent-duplicate trimming, and GameMaster self-dictionary splitting. */
+	/** Zero-hardcoding display-name normalizer using camelCase, repeated-word trimming, and GameMaster self-dictionary splitting. */
 	public static function cleanDisplayName(rawName:String, fallbackConst:String, isTrap:Bool, vocabFreq:Null<Map<String, Int>> = null,
 			spacedPairs:Null<Map<String, String>> = null):String {
 		var text = rawName != null && rawName != "" ? rawName : humanizeConstant(fallbackConst);
@@ -600,14 +655,12 @@ class Ring {
 		}
 		var words:Array<String> = buf.toString().split(" "); var out:Array<String> = [];
 		for (i in 0...words.length) {
-			var w = words[i];
-			if (w.length <= 1) continue;
+			var w = words[i]; if (w.length <= 1) continue;
 			var wl = w.toLowerCase();
 			if (out.length > 0 && out[out.length - 1].toLowerCase() == wl) break;
 			var pair = spacedPairs == null ? null : spacedPairs.get(wl);
-			if (pair != null) {
-				var sp = pair.indexOf(" "); out.push(pair.substr(0, sp)); out.push(pair.substr(sp + 1));
-			} else {
+			if (pair != null) { var sp = pair.indexOf(" "); out.push(pair.substr(0, sp)); out.push(pair.substr(sp + 1)); }
+			else {
 				var splitAt = findCompoundSplit(w, wl, vocabFreq);
 				if (splitAt > 0) { out.push(capWord(wl.substr(0, splitAt))); out.push(capWord(wl.substr(splitAt))); }
 				else out.push(w.charAt(0).toUpperCase() + w.substr(1));
@@ -626,8 +679,7 @@ class Ring {
 
 	static function findCompoundSplit(w:String, wl:String, freq:Null<Map<String, Int>>):Int {
 		if (freq == null || wl.length < 7 || !isAlpha(w)) return -1;
-		var selfF = freq.get(wl);
-		if (selfF != null && selfF > 3) return -1;
+		var selfF = freq.get(wl); if (selfF != null && selfF > 3) return -1;
 		var bestIdx = -1; var bestScore = 0;
 		for (k in 3...(wl.length - 2)) {
 			var fl = freq.get(wl.substr(0, k)); var fr = freq.get(wl.substr(k));
@@ -637,12 +689,14 @@ class Ring {
 	}
 
 	static function capWord(s:String):String return s.charAt(0).toUpperCase() + s.substr(1);
+	public static function posKey(c:String, x:Float, y:Float):String return c + ":" + Math.round(x) + ":" + Math.round(y);
+	public static function ringKey(x:Float, y:Float, r:Float, s:String):String return Math.round(x) + ":" + Math.round(y) + ":" + Math.round(r) + ":" + s;
+	static function strOf(v:Dynamic):String return v == null ? "" : Std.string(v);
+	static function safeFloat(v:Dynamic):Float { if (v == null) return 0.0; var n:Float = v; return Math.isNaN(n) ? 0.0 : n; }
 
 	public static function humanizeConstant(constant:String):String {
 		var parts:Array<String> = constant.split("_"); var words:Array<String> = [];
 		for (i in 0...parts.length) if (parts[i].length > 1) words.push(parts[i].charAt(0).toUpperCase() + parts[i].substr(1).toLowerCase());
 		return words.join(" ");
 	}
-
-	static function safeFloat(v:Dynamic):Float { if (v == null) return 0.0; var n:Float = v; return Math.isNaN(n) ? 0.0 : n; }
 }

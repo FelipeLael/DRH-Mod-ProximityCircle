@@ -17,7 +17,6 @@ import mods.api.dungeon.Floor;
 import mods.api.dungeon.Hero;
 import mods.api.dungeon.Monster;
 import mods.api.dungeon.Tile;
-import mods.proximity_circle.FloorRuntime;
 import mods.proximity_circle.Ring;
 import mods.proximity_circle.ui.Circles;
 import mods.proximity_circle.ui.PropHighlight;
@@ -26,54 +25,51 @@ import openfl.Lib;
 import openfl.events.Event;
 
 private class TargetWatch {
-	public var zoneIdx:Int; public var npcId:Int; public var expectedActive:Int; public var initialActive:Int; public var lastActive:Int;
-	public function new(zoneIdx:Int, npcId:Int, expectedActive:Int, initialActive:Int) {
-		this.zoneIdx = zoneIdx; this.npcId = npcId; this.expectedActive = expectedActive;
-		this.initialActive = initialActive; this.lastActive = initialActive;
+	public var hazard:Hazard; public var expectedActive:Int; public var initialActive:Int; public var lastActive:Int;
+	public function new(hazard:Hazard, expectedActive:Int, initialActive:Int) {
+		this.hazard = hazard; this.expectedActive = expectedActive; this.initialActive = initialActive; this.lastActive = initialActive;
 	}
 }
 
-/** Event-driven coordinator: O(1) DRH network hooks (`remoteTriggerState`, `hitPoints`, `tiles`), `FloorRuntime`, rings, props, and HUD. */
+/** Event-driven mod coordinator with stable `Hazard` identity (zero index remapping across secret-room reveals). */
 class Main extends Mod {
 	static final STARLING_RING_LAYER:Int = 12; static final FALLBACK_RING_LAYER:Int = 70;
+	static final MAX_WAIT_FRAMES:Int = 300; static final TOGGLE_KEY:UInt = 82; static final HIDDEN_TRACK_INTERVAL_MS:Int = 250;
 	static final TILES_FIELD:String = "DistributedDungeonFloor.tiles";
 	static final TRIGGER_STATE_FIELD:String = "DistributedNPCGameObject.remoteTriggerState";
 	static final HIT_POINTS_FIELD:String = "DistributedNPCGameObject.hitPoints";
-	static final TOGGLE_KEY:UInt = 82; static final HIDDEN_TRACK_INTERVAL_MS:Int = 250;
 	static final TARGET_TOLERANCE:Float = 0.5; static final SPAWN_RADIUS_SQ:Float = 16900.0; static final SPAWN_HERO_MARGIN:Float = 90.0;
 
-	var ctx:Context; var rings:Circles; var highlights:PropHighlight; var runtime:FloorRuntime;
-	var hud:Null<TrapHud> = null; var state:FloorState<Floor>; var currentGame:Null<DistributedDungeonFloor> = null;
+	var ctx:Context; var rings:Circles; var highlights:PropHighlight; var hud:Null<TrapHud> = null;
+	var currentFloor:Null<Floor> = null; var waitFrames:Int = -1; var currentGame:Null<DistributedDungeonFloor> = null;
 	var visible:Bool = true; var hasBuiltFloor:Bool = false; var builtFloorId:UInt = 0;
-	var frameHooked:Bool = false; var overlayLayerWarned:Bool = false; var lastHiddenTrackMs:Int = 0;
+	var frameHooked:Bool = false; var overlayLayerWarned:Bool = false; var ringsDirty:Bool = false; var lastHiddenTrackMs:Int = 0;
 
-	var tilesScratch:Array<TileInfo> = []; var remapScratch:Array<Int> = [];
-	var remoteHeroes:Array<Hero> = []; var heroXScratch:Array<Float> = [0.0, 0.0, 0.0, 0.0]; var heroYScratch:Array<Float> = [0.0, 0.0, 0.0, 0.0]; var lastHeroSig:Int = 0;
-	var spawnZoneByNpc:Map<Int, Int> = new Map();
-	var targetWatches:Array<TargetWatch> = []; var targetHeadByNpc:Map<Int, Int> = new Map(); var targetNextByNpc:Array<Int> = [];
+	var hazards:Array<Hazard> = []; var ringCount:Int = 0;
+	var remoteHeroes:Array<Hero> = []; var heroX:Array<Float> = [0.0, 0.0, 0.0, 0.0]; var heroY:Array<Float> = [0.0, 0.0, 0.0, 0.0];
+	var spawnByNpc:Map<Int, Hazard> = new Map(); var targetsByNpc:Map<Int, Array<TargetWatch>> = new Map();
 	var cachedAnalysis:Null<LibraryAnalysis> = null; var npcLookup:Null<NpcLookup> = null; var cachedGmJson:Dynamic = null;
 	var subscriptions:Array<Subscription> = []; var coreSubscriptions:Array<ModSubscription> = []; var frameListener:Event->Void;
 
 	override public function init(context:Context):Void {
-		ctx = context; state = new FloorState<Floor>(); rings = new Circles(); highlights = new PropHighlight(); runtime = new FloorRuntime();
-		frameListener = onFrame;
+		ctx = context; rings = new Circles(); highlights = new PropHighlight(); frameListener = onFrame;
 		subscriptions.push(ctx.keys.action("toggle", "Show or hide", "Shows or hides proximity rings, trap object markers, and the Trap HUD.", TOGGLE_KEY)
 			.onPress(function() {
-				visible = !visible; rings.setVisible(visible); highlights.setVisible(visible, runtime);
+				visible = !visible; rings.setVisible(visible); highlights.setVisible(visible);
 				if (!visible) { if (hud != null) hud.reset(); } else {
-					runtime.touch(FloorRuntime.DIRTY_RINGS | FloorRuntime.DIRTY_HUD);
+					ringsDirty = true;
 					if (currentGame != null && !currentGame.isDestroyed) {
-						var nowMs = Lib.getTimer(); stepRuntime(nowMs, currentGame); rings.syncStates(nowMs, runtime);
+						var nowMs = Lib.getTimer(); stepRings(nowMs, currentGame); rings.syncStates(nowMs, hazards, ringCount, true); ringsDirty = false;
 					}
 				}
 				syncListener();
 			}));
-		subscriptions.push(ctx.onFloorEnter(enterFloor));
+		subscriptions.push(ctx.onFloorEnter(function(floor:Floor) { removeMarkers(); currentFloor = floor; waitFrames = 0; syncListener(); }));
 		subscriptions.push(ctx.onFloorExit(function(_:Floor) leaveFloor()));
-		subscriptions.push(ctx.onTownEnter(enterTown));
+		subscriptions.push(ctx.onTownEnter(function() { leaveFloor(); cachedAnalysis = null; }));
 		subscriptions.push(ctx.onHeroSpawned(onHeroSpawned));
 		subscriptions.push(ctx.onHeroDespawned(onHeroDespawned));
-		subscriptions.push(ctx.onMonsterDespawned(function(m:Monster) { if (m != null && dropSpawnByNpcId((m.id : Int), Lib.getTimer())) syncListener(); }));
+		subscriptions.push(ctx.onMonsterDespawned(function(m:Monster) { if (m != null && dropSpawn((m.id : Int), Lib.getTimer())) syncListener(); }));
 		coreSubscriptions.push(ctx.core.onFieldReceived(onFieldReceived));
 		coreSubscriptions.push(ctx.core.onObjectReady(onObjectReady));
 		coreSubscriptions.push(ctx.core.onObjectGone(onObjectGone));
@@ -91,28 +87,24 @@ class Main extends Mod {
 		for (i in 0...coreSubscriptions.length) coreSubscriptions[i].cancel(); coreSubscriptions.resize(0);
 	}
 
-	function enterFloor(floor:Floor):Void { removeMarkers(); state.enter(floor); syncListener(); }
-	function leaveFloor():Void { if (state != null) state.leave(); removeMarkers(); syncListener(); }
-	function enterTown():Void { leaveFloor(); cachedAnalysis = null; }
+	function leaveFloor():Void { currentFloor = null; waitFrames = -1; removeMarkers(); syncListener(); }
 
 	function onHeroSpawned(hero:Hero):Void {
 		if (hero == null || hero.local) return;
 		for (i in 0...remoteHeroes.length) if (remoteHeroes[i].id == hero.id) return;
-		remoteHeroes.push(hero); runtime.invalidateBubble();
+		remoteHeroes.push(hero);
 	}
 
 	function onHeroDespawned(hero:Hero):Void {
 		if (hero == null || hero.local) return;
 		var i = remoteHeroes.length - 1;
 		while (i >= 0) { if (remoteHeroes[i].id == hero.id) remoteHeroes.splice(i, 1); i--; }
-		runtime.invalidateBubble();
 	}
 
 	function onFieldReceived(object:GameObject, _:UInt, fieldName:String):Void {
 		if (object == null) return;
 		if (fieldName == TILES_FIELD) {
-			var floor = state.currentFloor();
-			if (floor != null && object.id == floor.id) { runtime.invalidateAllBubbles(); state.refresh(); syncListener(); }
+			if (currentFloor != null && object.id == currentFloor.id) { waitFrames = 0; syncListener(); }
 			return;
 		}
 		var npc = Std.downcast(object, NPCGameObject);
@@ -120,41 +112,45 @@ class Main extends Mod {
 		if (fieldName == TRIGGER_STATE_FIELD) onTargetTriggerChanged(npc, Lib.getTimer());
 		else if (fieldName == HIT_POINTS_FIELD) {
 			var npcId:Int = (npc.id : Int); var nowMs = Lib.getTimer();
-			if (highlights != null) highlights.onPropHitPoints(npcId, nowMs, runtime);
-			if (npc.hitPoints <= 0 || npc.isDead()) dropSpawnByNpcId(npcId, nowMs);
+			if (highlights != null) highlights.onPropHitPoints(npcId, nowMs);
+			if (npc.hitPoints <= 0 || npc.isDead()) dropSpawn(npcId, nowMs);
 			syncListener();
 		}
 	}
 
 	function onObjectReady(object:GameObject):Void {
-		if (state == null || state.currentFloor() == null || object == null) return;
+		if (currentFloor == null || object == null) return;
 		var npc = Std.downcast(object, NPCGameObject);
 		if (npc == null) return;
 		var facade = ctx == null ? null : ctx.core.facade;
 		if (facade != null) observeNpc(npc, ensureNpcLookup(facade), true, currentGame);
-		if (highlights != null && highlights.tryTrack(npc, runtime)) syncListener();
+		if (highlights != null && highlights.tryTrack(npc, hazards, ringCount)) syncListener();
 	}
 
 	function onObjectGone(object:GameObject):Void {
 		if (object == null) return;
 		var nowMs = Lib.getTimer();
-		if (highlights != null) highlights.untrack(object.id, nowMs, runtime);
+		if (highlights != null) highlights.untrack(object.id, nowMs);
 		onActorGone(object.id, nowMs); syncListener();
 	}
 
 	function removeMarkers():Void {
-		currentGame = null; hasBuiltFloor = false; builtFloorId = 0;
-		tilesScratch.resize(0); remapScratch.resize(0); remoteHeroes.resize(0); clearWatches();
-		if (runtime != null) runtime.clear();
+		currentGame = null; hasBuiltFloor = false; builtFloorId = 0; ringCount = 0; ringsDirty = false;
+		hazards.resize(0); remoteHeroes.resize(0); spawnByNpc = new Map(); targetsByNpc = new Map();
 		if (hud != null) hud.reset();
 		if (highlights != null) highlights.clear();
 		if (rings != null) { rings.clear(); var layers = sceneGraph(); if (layers != null) layers.removeChild(rings.shape); }
 	}
 
+	function hasBrokenMemory(nowMs:Int):Bool {
+		for (i in ringCount...hazards.length) if (hazards[i].isBrokenMemory(nowMs)) return true;
+		return false;
+	}
+
 	function syncListener():Void {
-		if (ctx == null || ctx.overlay == null || frameListener == null || state == null || highlights == null) return;
+		if (ctx == null || ctx.overlay == null || frameListener == null || highlights == null) return;
 		var onFloor = currentGame != null && !currentGame.isDestroyed;
-		var needsFrame = state.isListening() || (onFloor && (runtime.ringCount > 0 || highlights.hasActive() || runtime.hasBrokenMemory()))
+		var needsFrame = waitFrames >= 0 || (onFloor && (ringCount > 0 || highlights.hasActive() || hasBrokenMemory(Lib.getTimer())))
 			|| (hud != null && hud.isAnimating());
 		if (needsFrame == frameHooked) return;
 		frameHooked = needsFrame;
@@ -163,22 +159,26 @@ class Main extends Mod {
 	}
 
 	function onFrame(_:Event):Void {
-		switch state.frame() {
-			case Nothing:
-			case Build(floor): if (buildFloor(floor)) state.built();
-			case GiveUp(floor): ctx.log("Proximity Circle: the game gave no data for floor " + floor.map + " in time; no rings on it.");
+		if (waitFrames >= 0 && currentFloor != null) {
+			if (buildFloor(currentFloor)) waitFrames = -1;
+			else {
+				waitFrames = waitFrames + 1;
+				if (waitFrames > MAX_WAIT_FRAMES) {
+					ctx.log("Proximity Circle: the game gave no data for floor " + currentFloor.map + " in time; no rings on it.");
+					currentFloor = null; waitFrames = -1;
+				}
+			}
 		}
 		var nowMs = Lib.getTimer();
 		if (visible) {
 			var facade = ctx.core.facade;
-			stepRuntime(nowMs, currentGame);
-			if (rings.needsRebuild(runtime.ringCount)) state.refresh();
-			else if (runtime.hasDirty(FloorRuntime.DIRTY_FLOOR | FloorRuntime.DIRTY_RINGS) || rings.needsPulse()) rings.syncStates(nowMs, runtime);
-			if (highlights.hasActive()) highlights.update(nowMs, facade == null ? null : facade.camera, currentGame, runtime);
-			if (hud != null) hud.update(nowMs, ctx.viewWidth, ctx.viewHeight, facade, currentGame, true, runtime);
-			runtime.clearDirty(FloorRuntime.DIRTY_FLOOR);
+			if (stepRings(nowMs, currentGame)) ringsDirty = true;
+			if (rings.needsRebuild(ringCount)) waitFrames = 0;
+			else if (ringsDirty || rings.needsPulse()) { rings.syncStates(nowMs, hazards, ringCount, ringsDirty); ringsDirty = false; }
+			if (highlights.hasActive()) highlights.update(nowMs, facade == null ? null : facade.camera, currentGame);
+			if (hud != null) hud.update(nowMs, ctx.viewWidth, ctx.viewHeight, facade, currentGame, true, hazards);
 		} else if (currentGame != null && nowMs - lastHiddenTrackMs >= HIDDEN_TRACK_INTERVAL_MS) {
-			lastHiddenTrackMs = nowMs; stepRuntime(nowMs, currentGame);
+			lastHiddenTrackMs = nowMs; if (stepRings(nowMs, currentGame)) ringsDirty = true;
 		}
 		syncListener();
 	}
@@ -200,189 +200,154 @@ class Main extends Mod {
 		var analysis = cachedAnalysis;
 		if (analysis == null || analysis.json != libraryJson) { analysis = Ring.prepareLibrary(libraryJson); cachedAnalysis = analysis; }
 
-		tilesScratch.resize(0);
-		var floorTiles:Array<Tile> = floor.tiles;
-		for (i in 0...floorTiles.length) tilesScratch.push(new TileInfo(floorTiles[i].id, floorTiles[i].x, floorTiles[i].y));
+		var tiles:Array<TileInfo> = []; var floorTiles:Array<Tile> = floor.tiles;
+		for (i in 0...floorTiles.length) tiles.push(new TileInfo(floorTiles[i].id, floorTiles[i].x, floorTiles[i].y));
 
 		var isSameFloor = hasBuiltFloor && builtFloorId == floor.id;
 		currentGame = game; hasBuiltFloor = true; builtFloorId = floor.id;
-		runtime.loadAnalysis(tilesScratch, analysis, lookup, isSameFloor, remapScratch);
-		syncWatchesOnFloorLoad(isSameFloor, remapScratch);
+		hazards = Ring.buildFloor(tiles, analysis, lookup, isSameFloor ? hazards : null);
+		ringCount = 0; while (ringCount < hazards.length && !hazards[ringCount].isProp) ringCount++;
+		if (!isSameFloor) { spawnByNpc = new Map(); targetsByNpc = new Map(); }
 
-		layers.removeChild(rings.shape); rings.build(runtime, starlingFloor); rings.setVisible(visible);
-		if (starlingFloor == null && runtime.ringCount > 0) layers.addChild(rings.shape, FALLBACK_RING_LAYER);
+		layers.removeChild(rings.shape); rings.build(hazards, ringCount, starlingFloor); rings.setVisible(visible);
+		if (starlingFloor == null && ringCount > 0) layers.addChild(rings.shape, FALLBACK_RING_LAYER);
 
 		var overlayLayer = layerMgr == null ? null : layerMgr.starlingOverlayLayer;
-		if (isSameFloor) highlights.onFloorReload(remapScratch, visible, overlayLayer, runtime);
-		else highlights.resetForFloor(visible, overlayLayer);
+		if (isSameFloor) highlights.onFloorReload(visible, overlayLayer) else highlights.resetForFloor(visible, overlayLayer);
 
 		if (game.remoteActors != null) {
 			var actors:Array<Dynamic> = Dictionaries.values(game.remoteActors);
 			for (i in 0...actors.length) {
 				var npc = Std.downcast(actors[i], NPCGameObject);
-				if (npc != null) { observeNpc(npc, lookup, false, game); highlights.tryTrack(npc, runtime); }
+				if (npc != null) { observeNpc(npc, lookup, false, game); highlights.tryTrack(npc, hazards, ringCount); }
 			}
 		}
-		if (isSameFloor && visible) rings.syncStates(Lib.getTimer(), runtime);
-		ctx.log("Proximity Circle: " + runtime.ringCount + " ring(s), " + (runtime.hazardCount - runtime.ringCount) + " prop trap(s) on " + floor.map);
+		ringsDirty = true;
+		if (isSameFloor && visible) { rings.syncStates(Lib.getTimer(), hazards, ringCount, true); ringsDirty = false; }
+		ctx.log("Proximity Circle: " + ringCount + " ring(s), " + (hazards.length - ringCount) + " prop trap(s) on " + floor.map);
 		return true;
 	}
 
-	function clearWatches():Void {
-		spawnZoneByNpc = new Map(); targetWatches.resize(0); targetHeadByNpc = new Map(); targetNextByNpc.resize(0); lastHeroSig = 0;
-	}
-
-	function hasTargetWatch(npcId:Int, zoneIdx:Int):Bool {
-		var h = targetHeadByNpc.get(npcId);
-		var wi = h == null ? -1 : h;
-		while (wi >= 0) { if (targetWatches[wi].zoneIdx == zoneIdx) return true; wi = targetNextByNpc[wi]; }
-		return false;
-	}
-
-	function addTargetWatch(zoneIdx:Int, npcId:Int, expA:Int, initA:Int):Void {
-		var slot = targetWatches.length; targetWatches.push(new TargetWatch(zoneIdx, npcId, expA, initA));
-		var prev = targetHeadByNpc.get(npcId); targetNextByNpc.push(prev == null ? -1 : prev); targetHeadByNpc.set(npcId, slot);
-	}
-
-	function syncWatchesOnFloorLoad(preserveExisting:Bool, oldToNew:Array<Int>):Void {
-		if (!preserveExisting) { clearWatches(); return; }
-		var live = runtime.hliveSpawns; var total = runtime.htargetTotal; var matched = runtime.htargetMatched;
-		for (z in 0...runtime.ringCount) { live[z] = 0; total[z] = 0; matched[z] = 0; }
-		var remappedSpawns = new Map<Int, Int>();
-		for (npcId in spawnZoneByNpc.keys()) {
-			var oldZ = spawnZoneByNpc.get(npcId);
-			var m = (oldZ != null && oldZ >= 0 && oldZ < oldToNew.length) ? oldToNew[oldZ] : -1;
-			if (m >= 0 && m < runtime.ringCount) { remappedSpawns.set(npcId, m); live[m] = live[m] + 1; }
+	function stepRings(nowMs:Int, game:Null<DistributedDungeonFloor>):Bool {
+		if (game == null || game.isDestroyed || ringCount == 0) return false;
+		var hCount = fillLiveHeroes(game); var changed = false;
+		for (i in 0...ringCount) {
+			var z:Hazard = hazards[i]; var insideCount = 0;
+			for (k in 0...hCount) {
+				var dx = heroX[k] - z.x; var dy = heroY[k] - z.y;
+				if (dx * dx + dy * dy <= z.radiusSq) insideCount++;
+			}
+			var isIn = z.has(Hazard.HF_ALL_HERO) ? (hCount > 0 && insideCount == hCount) : (insideCount > 0);
+			if (isIn != z.inside) { z.inside = isIn; changed = true; }
+			if (isIn && !z.hadHero) { z.hadHero = true; z.enterMs = nowMs; changed = true; }
+			if (z.recomputeStatus(nowMs)) changed = true;
 		}
-		spawnZoneByNpc = remappedSpawns;
-
-		var kept:Array<TargetWatch> = []; targetHeadByNpc = new Map(); targetNextByNpc.resize(0);
-		for (i in 0...targetWatches.length) {
-			var w:TargetWatch = targetWatches[i];
-			var m = (w.zoneIdx >= 0 && w.zoneIdx < oldToNew.length) ? oldToNew[w.zoneIdx] : -1;
-			if (m < 0 || m >= runtime.ringCount) continue;
-			w.zoneIdx = m; var slot = kept.length; kept.push(w);
-			var prev = targetHeadByNpc.get(w.npcId); targetNextByNpc.push(prev == null ? -1 : prev); targetHeadByNpc.set(w.npcId, slot);
-			total[m] = total[m] + 1; if (w.lastActive == w.expectedActive) matched[m] = matched[m] + 1;
-		}
-		targetWatches = kept;
+		return changed;
 	}
 
 	function observeNpc(npc:Null<NPCGameObject>, lookup:NpcLookup, allowSpawns:Bool, game:Null<DistributedDungeonFloor>):Void {
-		if (npc == null || npc.isDestroyed || !npc.hasPosition || npc.actorData == null || runtime.ringCount == 0) return;
+		if (npc == null || npc.isDestroyed || !npc.hasPosition || npc.actorData == null || ringCount == 0) return;
 		var constant = npc.actorData.constant;
 		if (constant == null) return;
-		var npcId:Int = (npc.id : Int); var npcX = npc.positionX; var npcY = npc.positionY;
-
-		// O(1) target placement binding via exact coordinate hash.
-		var ti = runtime.findTargetHead(constant, npcX, npcY);
-		while (ti >= 0) {
-			var z = runtime.targetZone[ti];
-			if (Math.abs(npcX - runtime.targetX[ti]) < TARGET_TOLERANCE && Math.abs(npcY - runtime.targetY[ti]) < TARGET_TOLERANCE
-				&& !hasTargetWatch(npcId, z)) {
-				var initA = npc.triggerState ? 1 : 0; var expA = runtime.targetExpectedActive[ti] > 0 ? 1 : 0;
-				addTargetWatch(z, npcId, expA, initA);
-				runtime.htargetTotal[z] = runtime.htargetTotal[z] + 1;
-				if (initA == expA) runtime.htargetMatched[z] = runtime.htargetMatched[z] + 1;
-				runtime.recomputeRingStatus(z, Lib.getTimer());
-			}
-			ti = runtime.targetNextByPos[ti];
-		}
-
-		if (!allowSpawns || runtime.genX.length == 0 || npc.isDead() || npc.hitPoints <= 0 || spawnZoneByNpc.exists(npcId)) return;
+		var npcId:Int = (npc.id : Int); var npcX = npc.positionX; var npcY = npc.positionY; var nowMs = Lib.getTimer();
 		var meta = lookup.resolve(constant);
-		if (!meta.has(NpcMeta.MF_COMBATANT) && !meta.has(NpcMeta.MF_CHEST)) return;
-		var heroCount = fillLiveHeroes(game);
-		var bestZone = -1; var bestDistSq:Float = SPAWN_RADIUS_SQ + 1.0;
+		var canClaim = allowSpawns && !npc.isDead() && npc.hitPoints > 0 && (meta.has(NpcMeta.MF_COMBATANT) || meta.has(NpcMeta.MF_CHEST)) && !spawnByNpc.exists(npcId);
+		var hCount = canClaim ? fillLiveHeroes(game) : 0;
+		var bestZone:Null<Hazard> = null; var bestDistSq:Float = SPAWN_RADIUS_SQ + 1.0;
 
-		for (z in 0...runtime.ringCount) {
-			var gStart = runtime.genHead[z]; var gEnd = runtime.genHead[z + 1];
-			if (gStart >= gEnd) continue;
-			if ((runtime.hbits[z] & FloorRuntime.HB_HAD_HERO) == 0 && !isHeroNear(heroCount, runtime.hx[z], runtime.hy[z], runtime.hradius[z] + SPAWN_HERO_MARGIN)) continue;
-			for (gi in gStart...gEnd) {
-				if (!spawnMatches(runtime.genConstant[gi], constant, meta, lookup)) continue;
-				var dx = npcX - runtime.genX[gi]; var dy = npcY - runtime.genY[gi]; var dSq = dx * dx + dy * dy;
-				if (dSq <= SPAWN_RADIUS_SQ && dSq < bestDistSq) { bestDistSq = dSq; bestZone = z; }
+		for (i in 0...ringCount) {
+			var z:Hazard = hazards[i];
+			for (ti in 0...z.targets.length) {
+				var t:TargetRef = z.targets[ti];
+				if (t.constant == constant && Math.abs(npcX - t.x) < TARGET_TOLERANCE && Math.abs(npcY - t.y) < TARGET_TOLERANCE) {
+					var rawList = targetsByNpc.get(npcId); var dup = false;
+					if (rawList != null) {
+						var list:Array<TargetWatch> = rawList;
+						for (wi in 0...list.length) if (list[wi].hazard == z) { dup = true; break; }
+					}
+					if (!dup) {
+						var list:Array<TargetWatch> = rawList != null ? rawList : [];
+						if (rawList == null) targetsByNpc.set(npcId, list);
+						var initA = npc.triggerState ? 1 : 0; var expA = t.expectedActive > 0 ? 1 : 0;
+						list.push(new TargetWatch(z, expA, initA));
+						z.targetTotal = z.targetTotal + 1;
+						if (initA == expA) z.targetMatched = z.targetMatched + 1;
+						if (z.recomputeStatus(nowMs)) ringsDirty = true;
+					}
+					break;
+				}
+			}
+			if (canClaim && z.generators.length > 0 && (z.hadHero || isHeroNear(hCount, z.x, z.y, z.radius + SPAWN_HERO_MARGIN))) {
+				for (gi in 0...z.generators.length) {
+					var g:SpawnRef = z.generators[gi];
+					if (!spawnMatches(g.spawnConstant, constant, meta, lookup)) continue;
+					var dx = npcX - g.x; var dy = npcY - g.y; var dSq = dx * dx + dy * dy;
+					if (dSq <= SPAWN_RADIUS_SQ && dSq < bestDistSq) { bestDistSq = dSq; bestZone = z; }
+				}
 			}
 		}
 
-		if (bestZone >= 0) {
-			spawnZoneByNpc.set(npcId, bestZone);
-			runtime.hbits[bestZone] = runtime.hbits[bestZone] | FloorRuntime.HB_HAD_SPAWN;
-			runtime.hliveSpawns[bestZone] = runtime.hliveSpawns[bestZone] + 1;
-			runtime.recomputeRingStatus(bestZone, Lib.getTimer());
-			runtime.touch(FloorRuntime.DIRTY_RINGS | FloorRuntime.DIRTY_HUD);
+		if (bestZone != null) {
+			spawnByNpc.set(npcId, bestZone);
+			bestZone.hadSpawn = true; bestZone.liveSpawns = bestZone.liveSpawns + 1;
+			bestZone.recomputeStatus(nowMs); ringsDirty = true;
 		}
 	}
 
 	function onTargetTriggerChanged(npc:NPCGameObject, nowMs:Int):Void {
-		var npcId:Int = (npc.id : Int); var h = targetHeadByNpc.get(npcId);
-		if (h == null) return;
-		var nowA = npc.triggerState ? 1 : 0; var wi:Int = h;
-		while (wi >= 0) {
-			var w:TargetWatch = targetWatches[wi];
-			if (w.zoneIdx >= 0 && w.lastActive != nowA) {
-				var z = w.zoneIdx;
-				if (w.lastActive == w.expectedActive && runtime.htargetMatched[z] > 0) runtime.htargetMatched[z] = runtime.htargetMatched[z] - 1;
-				w.lastActive = nowA;
-				if (nowA == w.expectedActive) runtime.htargetMatched[z] = runtime.htargetMatched[z] + 1;
-				if (nowA != w.initialActive && nowA == w.expectedActive)
-					runtime.hbits[z] = runtime.hbits[z] | FloorRuntime.HB_ANY_TRANS | FloorRuntime.HB_HAD_TARGET;
-				runtime.recomputeRingStatus(z, nowMs);
-			}
-			wi = targetNextByNpc[wi];
+		var rawList = targetsByNpc.get((npc.id : Int));
+		if (rawList == null) return;
+		var list:Array<TargetWatch> = rawList;
+		var nowA = npc.triggerState ? 1 : 0;
+		for (i in 0...list.length) {
+			var w:TargetWatch = list[i]; if (w.lastActive == nowA) continue;
+			var z = w.hazard;
+			if (w.lastActive == w.expectedActive && z.targetMatched > 0) z.targetMatched = z.targetMatched - 1;
+			w.lastActive = nowA;
+			if (nowA == w.expectedActive) z.targetMatched = z.targetMatched + 1;
+			if (nowA != w.initialActive && nowA == w.expectedActive) { z.anyTransition = true; z.hadTarget = true; }
+			if (z.recomputeStatus(nowMs)) ringsDirty = true;
 		}
 	}
 
-	function dropSpawnByNpcId(npcId:Int, nowMs:Int):Bool {
-		var z = spawnZoneByNpc.get(npcId);
+	function dropSpawn(npcId:Int, nowMs:Int):Bool {
+		var z = spawnByNpc.get(npcId);
 		if (z == null) return false;
-		spawnZoneByNpc.remove(npcId);
-		if (z >= 0 && z < runtime.ringCount && runtime.hliveSpawns[z] > 0) {
-			runtime.hliveSpawns[z] = runtime.hliveSpawns[z] - 1; runtime.recomputeRingStatus(z, nowMs);
-		}
-		runtime.touch(FloorRuntime.DIRTY_RINGS | FloorRuntime.DIRTY_HUD);
-		return true;
+		spawnByNpc.remove(npcId);
+		if (z.liveSpawns > 0) { z.liveSpawns = z.liveSpawns - 1; z.recomputeStatus(nowMs); }
+		ringsDirty = true; return true;
 	}
 
 	function onActorGone(id:UInt, nowMs:Int):Void {
-		var npcId:Int = (id : Int); dropSpawnByNpcId(npcId, nowMs);
-		var h = targetHeadByNpc.get(npcId);
-		if (h == null) return;
-		targetHeadByNpc.remove(npcId); var wi:Int = h;
-		while (wi >= 0) {
-			var w:TargetWatch = targetWatches[wi]; var z = w.zoneIdx; w.zoneIdx = -1;
-			if (z >= 0 && z < runtime.ringCount) {
-				if (runtime.htargetTotal[z] > 0) runtime.htargetTotal[z] = runtime.htargetTotal[z] - 1;
-				if (w.lastActive == w.expectedActive && runtime.htargetMatched[z] > 0) runtime.htargetMatched[z] = runtime.htargetMatched[z] - 1;
-				if ((runtime.hbits[z] & FloorRuntime.HB_HAD_HERO) != 0) runtime.hbits[z] = runtime.hbits[z] | FloorRuntime.HB_HAD_TARGET;
-				runtime.recomputeRingStatus(z, nowMs);
-			}
-			wi = targetNextByNpc[wi];
+		var npcId:Int = (id : Int); dropSpawn(npcId, nowMs);
+		var rawList = targetsByNpc.get(npcId);
+		if (rawList == null) return;
+		var list:Array<TargetWatch> = rawList;
+		targetsByNpc.remove(npcId);
+		for (i in 0...list.length) {
+			var w:TargetWatch = list[i]; var z = w.hazard;
+			if (z.targetTotal > 0) z.targetTotal = z.targetTotal - 1;
+			if (w.lastActive == w.expectedActive && z.targetMatched > 0) z.targetMatched = z.targetMatched - 1;
+			if (z.hadHero) z.hadTarget = true;
+			if (z.recomputeStatus(nowMs)) ringsDirty = true;
 		}
-	}
-
-	function stepRuntime(nowMs:Int, game:Null<DistributedDungeonFloor>):Void {
-		if (game == null || game.isDestroyed || (runtime.ringCount == 0 && !runtime.hasBrokenMemory())) return;
-		var heroCount = fillLiveHeroes(game);
-		runtime.step(nowMs, heroXScratch, heroYScratch, heroCount, lastHeroSig);
 	}
 
 	function fillLiveHeroes(game:Null<DistributedDungeonFloor>):Int {
-		var count = 0; var sig = 0;
+		var count = 0;
 		var owner = (game != null && !game.isDestroyed) ? game.activeOwnerAvatar : null;
-		if (isLiveActor(owner)) { heroXScratch[0] = owner.positionX; heroYScratch[0] = owner.positionY; count = 1; sig = (owner.id : Int); }
+		if (isLiveActor(owner)) { heroX[0] = owner.positionX; heroY[0] = owner.positionY; count = 1; }
 		for (i in 0...remoteHeroes.length) {
-			if (count >= FloorRuntime.MAX_HEROES) break;
+			if (count >= 4) break;
 			var h:Hero = remoteHeroes[i];
-			if (h.hp > 0) { heroXScratch[count] = h.x; heroYScratch[count] = h.y; count++; sig = sig * 31 + (h.id : Int); }
+			if (h.hp > 0) { heroX[count] = h.x; heroY[count] = h.y; count++; }
 		}
-		lastHeroSig = sig; return count;
+		return count;
 	}
 
-	function isHeroNear(heroCount:Int, zx:Float, zy:Float, radius:Float):Bool {
+	function isHeroNear(hCount:Int, zx:Float, zy:Float, radius:Float):Bool {
 		var rSq = radius * radius;
-		for (i in 0...heroCount) { var dx = heroXScratch[i] - zx; var dy = heroYScratch[i] - zy; if (dx * dx + dy * dy <= rSq) return true; }
+		for (i in 0...hCount) { var dx = heroX[i] - zx; var dy = heroY[i] - zy; if (dx * dx + dy * dy <= rSq) return true; }
 		return false;
 	}
 

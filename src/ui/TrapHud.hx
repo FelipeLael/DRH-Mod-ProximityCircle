@@ -3,7 +3,6 @@ package mods.proximity_circle.ui;
 import distributedObjects.DistributedDungeonFloor;
 import facade.DBFacade;
 import mods.api.Context;
-import mods.proximity_circle.FloorRuntime;
 import mods.proximity_circle.Main;
 import mods.proximity_circle.Ring;
 import openfl.display.DisplayObject;
@@ -59,7 +58,7 @@ private class RowView {
 	}
 }
 
-/** DRH-native Trap Inspector HUD on `ctx.overlay`, reading directly from `FloorRuntime`'s unified hazard table. */
+/** DRH-native Trap Inspector HUD on `ctx.overlay`, reading directly from `Array<Hazard>` with signature-cached rendering. */
 class TrapHud {
 	static final TOWN_SWF:String = "Resources/Art2D/UI/db_UI_town.swf";
 	static final SLOT_SYMS:Array<String> = ["inv_empty_slot_basic", "inv_empty_slot_rare", "inv_empty_slot_legendary"];
@@ -97,8 +96,7 @@ class TrapHud {
 	static final RING_NEAR_ENTER:Float = 300.0; static final RING_NEAR_EXIT:Float = 330.0;
 	static final PROP_NEAR_ENTER:Float = 320.0; static final PROP_NEAR_EXIT:Float = 350.0; static final PROP_DANGER_DIST:Float = 80.0;
 	static final VIS_IN_SPEED:Float = 0.0077; static final VIS_OUT_SPEED:Float = 0.0059;
-	static final DANGER_PULSE_RAD:Float = 0.0091106; static final ONSET_MS:Int = 180; static final HUGE_DIST:Float = 1.0e9;
-	static final RATIOS_2:Array<Int> = [0, 255];
+	static final DANGER_PULSE_RAD:Float = 0.0091106; static final ONSET_MS:Int = 180; static final RATIOS_2:Array<Int> = [0, 255];
 
 	var ctx:Null<Context>;
 	var root:Sprite; var bgShape:Shape; var chromeLayer:Sprite; var rowsShape:Shape; var bannerLayer:Sprite;
@@ -111,9 +109,8 @@ class TrapHud {
 	var gradMatrix:Matrix = new Matrix(); var gradCols:Array<UInt> = [0, 0]; var gradAlphas:Array<Float> = [0.98, 0.98];
 	var disposed:Bool = false; var titleFont:String = "_sans"; var bodyFont:String = "_sans"; var embedded:Bool = false;
 	var visibilityT:Float = 0.0; var currentAlpha:Float = 0.0; var targetAlpha:Float = 0.95; var lastFrameMs:Int = 0;
-	var wasShown:Bool = false; var lastHitCount:Int = 0; var lastCardHeight:Float = 96.0; var lastDanger:Bool = false;
-	var lastHasActive:Bool = false; var onsetStartMs:Int = -1; var lastViewW:Float = 0.0; var lastViewH:Float = 0.0; var lastHudAllowed:Bool = false;
-	var lastRenderSig:String = "";
+	var wasShown:Bool = false; var lastCardHeight:Float = 96.0; var lastDanger:Bool = false;
+	var lastHasActive:Bool = false; var onsetStartMs:Int = -1; var lastRenderSig:String = "";
 
 	public function new(context:Context) {
 		ctx = context;
@@ -157,7 +154,7 @@ class TrapHud {
 			if (disposed || clip == null) return;
 			if (stopFrame) clip.gotoAndStop(1);
 			fitCentered(clip, size); clip.visible = false; clip.mouseEnabled = false; clip.mouseChildren = false;
-			layer.addChild(clip); slots[index] = clip; lastHudAllowed = false; lastRenderSig = "";
+			layer.addChild(clip); slots[index] = clip; lastRenderSig = "";
 		});
 	}
 
@@ -183,7 +180,7 @@ class TrapHud {
 			applyFont(headerLabel, true); applyFont(pillLabel, false); applyFont(moreLabel, false);
 			for (i in 0...rowViews.length) { var r:RowView = rowViews[i]; applyFont(r.outcome, false); applyFont(r.source, false); applyFont(r.chip, false); }
 		}
-		lastHudAllowed = false; lastRenderSig = "";
+		lastRenderSig = "";
 	}
 
 	function onAlertIconArt(icon:Null<MovieClip>):Void {
@@ -191,7 +188,7 @@ class TrapHud {
 		if (alertIcon != null && alertIcon.parent != null) alertIcon.parent.removeChild(alertIcon);
 		icon.gotoAndStop(1); fitCentered(icon, 16.0); icon.x = icon.x + 22.0; icon.y = icon.y + 16.5;
 		icon.visible = false; icon.mouseEnabled = false; icon.mouseChildren = false;
-		alertIcon = icon; alertIconPlaying = false; root.addChild(icon); lastHudAllowed = false; lastRenderSig = "";
+		alertIcon = icon; alertIconPlaying = false; root.addChild(icon); lastRenderSig = "";
 	}
 
 	static function fitCentered(clip:DisplayObject, size:Float):Void {
@@ -208,14 +205,14 @@ class TrapHud {
 	function hideCard():Void { root.visible = false; dangerBorder.visible = false; onsetFlash.visible = false; }
 
 	public function reset():Void {
-		wasShown = false; lastHitCount = 0; lastHudAllowed = false; visibilityT = 0.0; currentAlpha = 0.0; targetAlpha = 0.95;
+		wasShown = false; visibilityT = 0.0; currentAlpha = 0.0; targetAlpha = 0.95;
 		lastDanger = false; lastHasActive = false; onsetStartMs = -1; lastRenderSig = ""; root.alpha = 0.0; hideCard(); setAlertIconActive(false);
 	}
 
 	public function dispose():Void { disposed = true; reset(); if (root.parent != null) root.parent.removeChild(root); ctx = null; }
 
 	public function update(nowMs:Int, viewW:Float, viewH:Float, facade:Null<DBFacade>, game:Null<DistributedDungeonFloor>, hudVisible:Bool,
-			runtime:FloorRuntime):Void {
+			hazards:Array<Hazard>):Void {
 		var dt = lastFrameMs == 0 ? 16 : (nowMs - lastFrameMs);
 		dt = dt < 0 ? 16 : (dt > 100 ? 100 : dt); lastFrameMs = nowMs;
 		var allow = hudVisible && viewW > 0 && viewH > 0 && game != null && !game.isDestroyed && game.isAlive() && facade != null
@@ -223,20 +220,13 @@ class TrapHud {
 			&& (facade.mainStateMachine == null || facade.mainStateMachine.currentStateName == "RunState");
 		var avatar = allow ? game.activeOwnerAvatar : null;
 		if (!allow || !Main.isLiveActor(avatar)) {
-			setAlertIconActive(false); wasShown = false; lastHitCount = 0; lastDanger = false; lastHudAllowed = false;
-			runtime.invalidateHudBubble(); fadeOut(dt, viewW, viewH); return;
+			setAlertIconActive(false); wasShown = false; lastDanger = false; lastRenderSig = ""; fadeOut(dt, viewW, viewH); return;
 		}
-		if (viewW != lastViewW || viewH != lastViewH || !lastHudAllowed) {
-			lastViewW = viewW; lastViewH = viewH; lastHudAllowed = true; runtime.touch(FloorRuntime.DIRTY_HUD);
+		var wasDanger = lastDanger;
+		if (scanAndRender(nowMs, avatar.positionX, avatar.positionY, hazards) == 0) {
+			wasShown = false; lastDanger = false; setAlertIconActive(false); fadeOut(dt, viewW, viewH); return;
 		}
-		var heroX = avatar.positionX; var heroY = avatar.positionY;
-		if (!runtime.canSkipHudScan(heroX, heroY)) {
-			var wasDanger = lastDanger;
-			lastHitCount = scanAndRender(heroX, heroY, runtime);
-			runtime.clearDirty(FloorRuntime.DIRTY_HUD | FloorRuntime.DIRTY_PROPS);
-			if (lastHitCount == 0) { wasShown = false; lastDanger = false; setAlertIconActive(false); fadeOut(dt, viewW, viewH); return; }
-			wasShown = true; if (lastDanger && !wasDanger) onsetStartMs = nowMs;
-		} else if (lastHitCount == 0) { fadeOut(dt, viewW, viewH); return; }
+		wasShown = true; if (lastDanger && !wasDanger) onsetStartMs = nowMs;
 
 		visibilityT = Math.min(1.0, visibilityT + dt * VIS_IN_SPEED);
 		var desired = visibilityT * targetAlpha; var step = dt * (desired > currentAlpha ? 0.0085 : 0.0055);
@@ -255,52 +245,46 @@ class TrapHud {
 		else dangerBorder.visible = false;
 	}
 
-	/** Single unified spatial pass over ALL hazards (rings, live props, and recently broken props). */
-	function scanAndRender(heroX:Float, heroY:Float, runtime:FloorRuntime):Int {
+	/** Single unified spatial pass over all floor hazards (rings, live props, and recently broken props). */
+	function scanAndRender(nowMs:Int, heroX:Float, heroY:Float, hazards:Array<Hazard>):Int {
 		var ringTh = wasShown ? RING_NEAR_EXIT : RING_NEAR_ENTER; var propTh = wasShown ? PROP_NEAR_EXIT : PROP_NEAR_ENTER;
-		var minDist = HUGE_DIST; var groupMap = new Map<String, ThreatItem>(); var groups:Array<ThreatItem> = []; var total = 0;
+		var groupMap = new Map<String, ThreatItem>(); var groups:Array<ThreatItem> = []; var total = 0;
 
-		for (h in 0...runtime.hazardCount) {
-			var flags = runtime.hflags[h]; var bits = runtime.hbits[h];
-			var isProp = (flags & FloorRuntime.HF_PROP) != 0; var isBroken = isProp && (bits & FloorRuntime.HB_PROP_BROKEN) != 0;
-			if (isProp && !isBroken && (bits & FloorRuntime.HB_PROP_LIVE) == 0) continue;
-
-			var r = runtime.hradius[h]; var dx = heroX - runtime.hx[h]; var dy = heroY - runtime.hy[h]; var dist = Math.sqrt(dx * dx + dy * dy);
-			var reach = isProp ? propTh : (r + ringTh);
-			var nb = Math.abs(dist - reach); if (nb < minDist) minDist = nb;
-			if (!isBroken) { var db = Math.abs(dist - (isProp ? PROP_DANGER_DIST : r)); if (db < minDist) minDist = db; }
-			if (dist > reach) continue;
+		for (i in 0...hazards.length) {
+			var h:Hazard = hazards[i]; var isBroken = h.isProp && h.isBrokenMemory(nowMs);
+			if (h.isProp && !isBroken && !h.propLive) continue;
+			var dx = heroX - h.x; var dy = heroY - h.y; var dist = Math.sqrt(dx * dx + dy * dy);
+			if (dist > (h.isProp ? propTh : h.radius + ringTh)) continue;
 			total++;
 
-			var st = runtime.hstatus[h]; var eff = runtime.heffect[h]; var live = runtime.hliveSpawns[h]; var sum = runtime.hsummary[h];
-			var isSpawn = live > 0 || (flags & FloorRuntime.HF_SPAWN_TEXT) != 0;
-			var danger = false; var ck = CHIP_ARMED; var ct = "ARMED"; var src = runtime.hlabel[h]; var pfx = "";
-			if (isBroken) { st = FloorRuntime.STATUS_ACTIVE; ck = CHIP_SPAWNED; ct = isSpawn ? "SPAWNED" : "BROKEN"; src = src + " (Broken)"; pfx = "B"; }
-			else if (isProp) {
-				var hit = (flags & FloorRuntime.HF_PROP_HIT) != 0; var fired = st == FloorRuntime.STATUS_ACTIVE;
+			var st = h.status; var isSpawn = h.liveSpawns > 0 || h.has(Hazard.HF_SPAWN_TEXT);
+			var danger = false; var ck = CHIP_ARMED; var ct = "ARMED"; var src = h.label; var pfx = "";
+			if (isBroken) { st = Hazard.STATUS_ACTIVE; ck = CHIP_SPAWNED; ct = isSpawn ? "SPAWNED" : "BROKEN"; src = src + " (Broken)"; pfx = "B"; }
+			else if (h.isProp) {
+				var hit = h.has(Hazard.HF_PROP_HIT); var fired = st == Hazard.STATUS_ACTIVE;
 				danger = !fired && dist <= PROP_DANGER_DIST; ck = fired ? CHIP_SPAWNED : (danger ? CHIP_AVOID_PROP : CHIP_ARMED);
 				ct = fired ? "SPAWNED" : (danger ? (hit ? "DON'T HIT" : "NO BREAK") : "ARMED");
 				src = src + (hit ? " (Hit)" : " (Break)"); pfx = "P";
 			} else {
-				var edge = dist - r;
-				danger = edge <= 0.0 && (st == FloorRuntime.STATUS_ARMED || (st == FloorRuntime.STATUS_ACTIVE && !isSpawn));
+				var edge = dist - h.radius;
+				danger = edge <= 0.0 && (st == Hazard.STATUS_ARMED || (st == Hazard.STATUS_ACTIVE && !isSpawn));
 				if (danger) { ck = CHIP_STEP_OFF; ct = "STEP OFF!"; }
-				else if (st == FloorRuntime.STATUS_ACTIVE) { ck = isSpawn ? CHIP_SPAWNED : CHIP_FIRING; ct = live > 0 ? (live + " ALIVE") : (isSpawn ? "SPAWNED" : "FIRING!"); }
-				else if (st == FloorRuntime.STATUS_CLEARED) {
-					ck = CHIP_CLEARED; ct = isSpawn ? "CLEARED" : (eff == EffectKind.GATE && (flags & FloorRuntime.HF_OPENS_GATE) != 0 ? "OPENED" : (eff == EffectKind.DISARM ? "SAFE" : "CLEARED"));
+				else if (st == Hazard.STATUS_ACTIVE) { ck = isSpawn ? CHIP_SPAWNED : CHIP_FIRING; ct = h.liveSpawns > 0 ? (h.liveSpawns + " ALIVE") : (isSpawn ? "SPAWNED" : "FIRING!"); }
+				else if (st == Hazard.STATUS_CLEARED) {
+					ck = CHIP_CLEARED;
+					ct = h.has(Hazard.HF_OPENS_GATE | Hazard.HF_UNLOCKS_GATE) ? "OPENED" : (isSpawn ? "CLEARED" : (h.effect == EffectKind.DISARM ? "SAFE" : "CLEARED"));
 				}
 				dist = edge < 0.0 ? 0.0 : edge; pfx = "R";
 			}
-			var key = pfx + "|" + st + "|" + ck + "|" + src + "|" + sum;
-			var ex:Null<ThreatItem> = groupMap.get(key);
-			if (ex == null) { var it = new ThreatItem(isProp, danger, st, eff, dist, live, src, sum, ct, ck, key); groupMap.set(key, it); groups.push(it); }
+			var key = pfx + "|" + st + "|" + ck + "|" + src + "|" + h.summary;
+			var ex = groupMap.get(key);
+			if (ex == null) { var it = new ThreatItem(h.isProp, danger, st, h.effect, dist, h.liveSpawns, src, h.summary, ct, ck, key); groupMap.set(key, it); groups.push(it); }
 			else {
-				var m:ThreatItem = ex; m.count = m.count + 1; m.liveSpawns = m.liveSpawns + live;
-				if (danger) m.inDanger = true; if (dist < m.dist) m.dist = dist;
-				if (m.chipKind == CHIP_SPAWNED && m.liveSpawns > 0) m.chipText = m.liveSpawns + " ALIVE";
+				ex.count = ex.count + 1; ex.liveSpawns = ex.liveSpawns + h.liveSpawns;
+				if (danger) ex.inDanger = true; if (dist < ex.dist) ex.dist = dist;
+				if (ex.chipKind == CHIP_SPAWNED && ex.liveSpawns > 0) ex.chipText = ex.liveSpawns + " ALIVE";
 			}
 		}
-		runtime.commitHudBubble(heroX, heroY, minDist);
 		if (groups.length > 0) { sortItems(groups); renderCard(groups, total); } else lastRenderSig = "";
 		return total;
 	}
@@ -331,8 +315,8 @@ class TrapHud {
 		var ringD = false; var propD = false; var hasAct = false; var allClr = true;
 		for (i in 0...groups.length) {
 			var g:ThreatItem = groups[i];
-			if (g.status != FloorRuntime.STATUS_CLEARED) allClr = false;
-			if (g.status == FloorRuntime.STATUS_ACTIVE) hasAct = true;
+			if (g.status != Hazard.STATUS_CLEARED) allClr = false;
+			if (g.status == Hazard.STATUS_ACTIVE) hasAct = true;
 			if (g.inDanger) { if (g.isProp) propD = true else ringD = true; }
 		}
 		var hasDanger = ringD || propD; var cs = ringD ? 4 : (propD ? 3 : (allClr ? 2 : (hasAct ? 1 : 0)));
@@ -340,15 +324,13 @@ class TrapHud {
 		var hdr = (ringD && propD) ? "WATCH OUT!" : (cs == 0 && totalNearby > 1 ? (totalNearby + " TRAPS AHEAD") : st.header);
 		var cardH = Math.max(104.0, HEADER_H + 8 + visCount * ROW_H + (visCount > 1 ? (visCount - 1) * ROW_GAP : 0) + (extra > 0 ? FOOTER_H + 2 : 0) + PAD_BOTTOM);
 		lastCardHeight = cardH;
-
 		setAlertIconActive(hasDanger);
+
 		var sig = cs + "|" + hdr + "|" + extra + "|" + (allClr ? 1 : 0);
-		for (ri in 0...visCount) {
-			var it:ThreatItem = groups[ri];
-			sig = sig + ";" + it.key + ":" + it.count + ":" + it.liveSpawns + ":" + (it.inDanger ? 1 : 0);
-		}
+		for (ri in 0...visCount) { var it:ThreatItem = groups[ri]; sig = sig + ";" + it.key + ":" + it.count + ":" + it.liveSpawns + ":" + (it.inDanger ? 1 : 0); }
 		if (sig == lastRenderSig) return;
 		lastRenderSig = sig;
+
 		headerLabel.x = (alertIcon != null && hasDanger) ? 34 : 18;
 		fitText(headerLabel, hdr, st.hdrCol, CARD_WIDTH - headerLabel.x - 90);
 		setFieldText(pillLabel, st.pill, allClr ? 0xC8B294 : 0xFFFFFF);
@@ -375,7 +357,7 @@ class TrapHud {
 			var row:RowView = rowViews[ri];
 			if (ri >= visCount) { row.outcome.visible = false; row.source.visible = false; row.chip.visible = false; row.badgeRoot.visible = false; continue; }
 			var item:ThreatItem = groups[ri]; var rowY = HEADER_H + 8 + ri * (ROW_H + ROW_GAP);
-			var clr = item.status == FloorRuntime.STATUS_CLEARED; var act = item.status == FloorRuntime.STATUS_ACTIVE;
+			var clr = item.status == Hazard.STATUS_CLEARED; var act = item.status == Hazard.STATUS_ACTIVE;
 			var boss = EffectKind.isBoss(item.effect); var rAlp = (clr && !allClr) ? 0.56 : 1.0;
 
 			if (item.inDanger) fillGrad(rg, PAD_X, rowY, CARD_WIDTH - PAD_X * 2, ROW_H, 6, 0x6B1510, 0x420B07, 0.84, 1.2, 0xC93024, 0.90);
@@ -437,7 +419,7 @@ class TrapHud {
 
 	static function compareItems(l:ThreatItem, r:ThreatItem):Int {
 		if (l.inDanger != r.inDanger) return l.inDanger ? -1 : 1;
-		var lc = l.status == FloorRuntime.STATUS_CLEARED; var rc = r.status == FloorRuntime.STATUS_CLEARED;
+		var lc = l.status == Hazard.STATUS_CLEARED; var rc = r.status == Hazard.STATUS_CLEARED;
 		if (lc != rc) return lc ? 1 : -1;
 		if (l.status != r.status) return l.status - r.status;
 		if (l.effect != r.effect) return r.effect - l.effect;

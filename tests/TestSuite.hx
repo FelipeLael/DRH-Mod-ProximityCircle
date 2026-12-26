@@ -1,5 +1,3 @@
-import mods.proximity_circle.FloorRuntime;
-import mods.proximity_circle.FloorState;
 import mods.proximity_circle.Ring;
 
 class TestSuite {
@@ -19,8 +17,17 @@ class TestSuite {
 	}
 
 	static function makeObj(id:String, type:String, constant:String, x:Float = 0.0, y:Float = 0.0, radius:Float = 0.0, npcId:String = "",
-			spawnConst:String = "", maxSpawns:Int = 1, triggerOnce:Bool = false):LibraryObj {
-		return new LibraryObj(id, type, constant, x, y, radius, npcId, spawnConst, maxSpawns, triggerOnce);
+			spawnConst:String = "", maxSpawns:Int = 1, triggerOnce:Bool = false):Dynamic {
+		return {
+			id: id, type: type, constant: constant, x: x, y: y, radius: radius,
+			npcId: npcId, spawnConstant: spawnConst, maxSpawns: maxSpawns, triggerOnce: triggerOnce
+		};
+	}
+
+	static function makeLink(src:String, dst:String):Dynamic return {triggerId: src, triggerableId: dst};
+
+	static function makeAnalysis(tileId:String, objs:Array<Dynamic>, links:Array<Dynamic>):LibraryAnalysis {
+		return Ring.prepareLibrary({LETiles: [{id: tileId, LEObjects: objs}], LETriggers: links});
 	}
 
 	static function makeLookup():NpcLookup {
@@ -62,7 +69,8 @@ class TestSuite {
 				{Constant: "NORDIC_SPIKES", Name: "Trap Spikes", CharType: "PROP", Species: "TRAP", Weapon1: "EN_SPIKE_WPN"},
 				{Constant: "AZTEC_FLAMESPIKES", Name: "Spike Tile", CharType: "PROP", Species: "TRAP", Weapon1: "EN_FLAME_SPIKE_TRAP_WEAPON", Attack1: "TRAP_FLAME_SPIKE"},
 				{Constant: "NORDIC_GARGOYLE_EMITTER", Name: "Gargoyle Arrow Trap", CharType: "PROP", Species: "TRAP", Weapon1: "EN_ARROW_WPN"},
-				{Constant: "MINE_TRAP", Name: "Proximity Mine Trap", CharType: "BEAST", Species: "ENEMY", Weapon1: "EN_MINE_WPN"},
+				{Constant: "MINE_TRAP", Name: "Proximity Mine Trap", CharType: "ENEMY", Species: "TRAP", Weapon1: "EN_MINE_WPN"},
+				{Constant: "LION", Name: "Lion", CharType: "BEAST", Species: "ANIMAL", Weapon1: "EN_LION_WPN"},
 				{Constant: "CASTLE_EXITGATE", Name: "Exit Gate", CharType: "PROP", Species: "DOOR"},
 				{Constant: "CASTLE_ARENA_TRAP_TRIGGER", Name: "Plate", CharType: "PROP", Species: "TRIGGER", ActivateSound: "TEMP_SwitchHit2b"},
 				{Constant: "NORDIC_TEMPLE_TRAP_TRIGGER_A", Name: "Plate", CharType: "PROP", Species: "TRIGGER", ActivateSound: "TEMP_SwitchHit2b"},
@@ -72,33 +80,18 @@ class TestSuite {
 		});
 	}
 
-	static function testFloorState():Void {
-		var fs = new FloorState<String>();
-		check(!fs.isListening(), "FloorState initial not listening");
-		eq(fs.currentFloor(), null, "FloorState initial null");
-		check(Type.enumEq(fs.frame(), Nothing), "FloorState Idle frame Nothing");
+	static function findHazardAt(hazards:Array<Hazard>, x:Float, y:Float, isProp:Bool):Null<Hazard> {
+		for (i in 0...hazards.length) {
+			var h = hazards[i];
+			if (h.isProp == isProp && Math.abs(h.x - x) < 0.5 && Math.abs(h.y - y) < 0.5) return h;
+		}
+		return null;
+	}
 
-		fs.enter("F1");
-		check(fs.isListening(), "FloorState Waiting listening");
-		eq(fs.currentFloor(), "F1", "FloorState Waiting current");
-		check(Type.enumEq(fs.frame(), Build("F1")), "FloorState frame Build");
-
-		fs.built();
-		check(!fs.isListening(), "FloorState Shown not listening");
-		eq(fs.currentFloor(), "F1", "FloorState Shown current");
-		check(Type.enumEq(fs.frame(), Nothing), "FloorState Shown frame Nothing");
-
-		fs.refresh();
-		check(fs.isListening(), "FloorState refresh re-enters Waiting");
-
-		for (_ in 0...FloorState.MAX_WAIT_FRAMES) check(Type.enumEq(fs.frame(), Build("F1")), "FloorState builds up to MAX_WAIT_FRAMES");
-		check(Type.enumEq(fs.frame(), GiveUp("F1")), "FloorState gives up after MAX_WAIT_FRAMES");
-		check(!fs.isListening(), "FloorState Idle after GiveUp");
-		eq(fs.currentFloor(), null, "FloorState current null after GiveUp");
-
-		fs.enter("F2");
-		fs.leave();
-		check(!fs.isListening(), "FloorState leave -> Idle");
+	static function countRings(hazards:Array<Hazard>):Int {
+		var n = 0;
+		while (n < hazards.length && !hazards[n].isProp) n++;
+		return n;
 	}
 
 	static function testEffectLatticeTiersAndGameMaster():Void {
@@ -132,6 +125,10 @@ class TestSuite {
 		eq(Ring.cleanDisplayName("Blade TrapTrap Balde", "X", true), "Blade Trap", "Repeated-word truncation fixes DRH typo generically");
 		eq(lookup.resolve("CASTLE_ARENA_SMASH_WEAPONRACK").name, "Weapon Rack", "GM self-dictionary splits Weaponrack");
 		eq(lookup.resolve("SKELETON_MINIBOSS").name, "Skeleton", "GM boss affix cleanup strips trailing Miniboss");
+		eq(lookup.resolve("LION").name, "Lion", "1-word combatant does not get Trap suffix");
+		check(lookup.resolve("LION").has(NpcMeta.MF_COMBATANT), "LION is combatant");
+		check(lookup.resolve("MINE_TRAP").has(NpcMeta.MF_ATTACK_TRAP), "ENEMY/TRAP stays attack trap");
+		check(!lookup.resolve("MINE_TRAP").has(NpcMeta.MF_COMBATANT), "ENEMY/TRAP is not combatant");
 		eq(lookup.resolve("MINIBOSS").roleMask, NpcMeta.ROLE_MINIBOSS, "Abstract role token MINIBOSS seeded in lookup");
 	}
 
@@ -150,7 +147,7 @@ class TestSuite {
 
 	static function testCorpusBug1PressurePlatesAndGameMasterLabels():Void {
 		var lookup = makeLookup();
-		var objs = [
+		var objs:Array<Dynamic> = [
 			makeObj("decor_rug", "LEProp", "RUG_A", 0, 0),
 			makeObj("z_disarm", "LETrigger", "PROXIMITY_TRIGGER", 10, 10, 60),
 			makeObj("ng_d", "LETriggerGate", "NOT_GATE"),
@@ -173,46 +170,42 @@ class TestSuite {
 			makeObj("mines", "LETriggerable", "MINE_TRAP", 320, 10),
 			makeObj("plate4", "LETriggerable", "JURASSIC_DINO_TRAP_TRIGGER", 300, 10)
 		];
-		var links = [
-			new Link("z_disarm", "ng_d"), new Link("ng_d", "spikes1"), new Link("z_disarm", "plate1"),
-			new Link("z_gate", "ng_g"), new Link("ng_g", "gate1"), new Link("z_gate", "plate2"),
-			new Link("z_dud", "plate3"), new Link("z_garg", "garg1"), new Link("z_flame", "fspike"),
-			new Link("w_cage", "ng_c"), new Link("ng_c", "gen_r"), new Link("ng_c", "mines"), new Link("ng_c", "plate4")
+		var links:Array<Dynamic> = [
+			makeLink("z_disarm", "ng_d"), makeLink("ng_d", "spikes1"), makeLink("z_disarm", "plate1"),
+			makeLink("z_gate", "ng_g"), makeLink("ng_g", "gate1"), makeLink("z_gate", "plate2"),
+			makeLink("z_dud", "plate3"), makeLink("z_garg", "garg1"), makeLink("z_flame", "fspike"),
+			makeLink("w_cage", "ng_c"), makeLink("ng_c", "gen_r"), makeLink("ng_c", "mines"), makeLink("ng_c", "plate4")
 		];
-		var graph = TileGraph.fromObjects(objs, links, lookup);
-		eq(graph.nodeCount, objs.length - 1, "Unwired LEProp skipped at graph ingestion");
-		var analysis = LibraryAnalysis.fromGraph(graph, lookup);
-		var rt = new FloorRuntime();
-		rt.loadAnalysis([new TileInfo("default", 0, 0)], analysis, lookup, false);
+		var hazards = Ring.buildFloor([new TileInfo("default", 0, 0)], makeAnalysis("default", objs, links), lookup);
 
-		eq(rt.hazardCount, 5, "Bug1: dud plate zone dropped, 4 rings + 1 prop kept");
-		eq(rt.ringCount, 4, "Bug1: 4 rings in partition 0..ringCount-1");
+		eq(hazards.length, 5, "Bug1: dud plate zone dropped, 4 rings + 1 prop kept");
+		eq(countRings(hazards), 4, "Bug1: 4 rings partitioned before props");
 
-		var disarmIdx = findHazardAt(rt, 10, 10, false);
-		check(disarmIdx >= 0, "Bug1: disarm zone found");
-		eq(rt.heffect[disarmIdx], EffectKind.DISARM, "Bug1: disarm effect is DISARM");
-		eq(rt.hsummary[disarmIdx], "Disarms Trap", "Bug1: disarm summary clean");
+		var disarm = findHazardAt(hazards, 10, 10, false);
+		check(disarm != null, "Bug1: disarm zone found");
+		eq(disarm.effect, EffectKind.DISARM, "Bug1: disarm effect is DISARM");
+		eq(disarm.summary, "Disarms Trap", "Bug1: disarm summary clean");
 
-		var gateIdx = findHazardAt(rt, 100, 10, false);
-		check(gateIdx >= 0, "Bug1: gate zone found");
-		eq(rt.heffect[gateIdx], EffectKind.GATE, "Bug1: gate effect is GATE");
-		check((rt.hflags[gateIdx] & FloorRuntime.HF_OPENS_GATE) != 0, "Bug1: HF_OPENS_GATE set");
-		eq(rt.hsummary[gateIdx], "Opens Gate", "Bug1: gate summary clean");
+		var gate = findHazardAt(hazards, 100, 10, false);
+		check(gate != null, "Bug1: gate zone found");
+		eq(gate.effect, EffectKind.GATE, "Bug1: gate effect is GATE");
+		check(gate.has(Hazard.HF_OPENS_GATE), "Bug1: HF_OPENS_GATE set");
+		eq(gate.summary, "Opens Gate", "Bug1: gate summary clean");
 
-		var gargIdx = findHazardAt(rt, 250, 10, false);
-		eq(rt.hsummary[gargIdx], "Gargoyle Arrow Trap", "GMNpc.Name fixes Nordic Gargoyle Arrow Trap");
+		var garg = findHazardAt(hazards, 250, 10, false);
+		eq(garg.summary, "Gargoyle Arrow Trap", "GMNpc.Name fixes Nordic Gargoyle Arrow Trap");
 
-		var flameIdx = findHazardAt(rt, 280, 10, false);
-		eq(rt.hsummary[flameIdx], "Flame Spike Trap", "Attack1 refinement upgrades Spike Tile -> Flame Spike Trap");
+		var flame = findHazardAt(hazards, 280, 10, false);
+		eq(flame.summary, "Flame Spike Trap", "Attack1 refinement upgrades Spike Tile -> Flame Spike Trap");
 
-		var cageIdx = findHazardAt(rt, 300, 10, true);
-		check(cageIdx >= rt.ringCount, "Bug1: prop trap stored in prop partition");
-		eq(rt.hsummary[cageIdx], "2x Raptor + Proximity Mine Trap", "Bug1: plate ignored, GMNpc mine label used");
+		var cage = findHazardAt(hazards, 300, 10, true);
+		check(cage != null && cage.isProp, "Bug1: prop trap stored in prop partition");
+		eq(cage.summary, "2x Raptor + Proximity Mine Trap", "Bug1: plate ignored, GMNpc mine label used");
 	}
 
 	static function testCorpusBug2SuicideChaining():Void {
 		var lookup = makeLookup();
-		var objs = [
+		var objs:Array<Dynamic> = [
 			makeObj("z_ice", "LETrigger", "PROXIMITY_TRIGGER", 10, 20, 90, "", "", 1, true),
 			makeObj("sui_imp", "LETrigger", "NPC_SUICIDE_TRIGGER", 10, 20, 0, "f_imp"),
 			makeObj("sui_yeti", "LETrigger", "NPC_SUICIDE_TRIGGER", 10, 20, 0, "f_yeti"),
@@ -225,23 +218,21 @@ class TestSuite {
 			makeObj("gen_imp", "LENPCGenerator", "NPC_GENERATOR", 50, 20, 0, "", "MINI_BOSS_IMP", 1),
 			makeObj("gen_yeti", "LENPCGenerator", "NPC_GENERATOR", 60, 20, 0, "", "CRAZED_YETI", 2)
 		];
-		var links = [
-			new Link("z_ice", "sui_imp"), new Link("z_ice", "sui_yeti"),
-			new Link("lt_imp", "ng_imp"), new Link("ng_imp", "gen_imp"),
-			new Link("lt_yeti", "ng_yeti"), new Link("ng_yeti", "gen_yeti")
+		var links:Array<Dynamic> = [
+			makeLink("z_ice", "sui_imp"), makeLink("z_ice", "sui_yeti"),
+			makeLink("lt_imp", "ng_imp"), makeLink("ng_imp", "gen_imp"),
+			makeLink("lt_yeti", "ng_yeti"), makeLink("ng_yeti", "gen_yeti")
 		];
-		var graph = TileGraph.fromObjects(objs, links, lookup);
-		var rt = new FloorRuntime();
-		rt.loadAnalysis([new TileInfo("default", 0, 0)], LibraryAnalysis.fromGraph(graph, lookup), lookup, false);
-		var zIce = findHazardAt(rt, 10, 20, false);
-		check(zIce >= 0, "Bug2: Ice Dragon freeze zone emitted");
-		eq(rt.heffect[zIce], EffectKind.BOSS, "Bug2: Ice Dragon freeze zone promoted to BOSS");
-		eq(rt.hsummary[zIce], "BOSS: Imp + 2x Crazed Yeti", "Bug2+Bug4: clean canonical BOSS summary");
+		var hazards = Ring.buildFloor([new TileInfo("default", 0, 0)], makeAnalysis("default", objs, links), lookup);
+		var zIce = findHazardAt(hazards, 10, 20, false);
+		check(zIce != null, "Bug2: Ice Dragon freeze zone emitted");
+		eq(zIce.effect, EffectKind.BOSS, "Bug2: Ice Dragon freeze zone promoted to BOSS");
+		eq(zIce.summary, "BOSS: Imp + 2x Crazed Yeti", "Bug2+Bug4: clean canonical BOSS summary");
 	}
 
 	static function testCorpusBug3TimerParityAndDedup():Void {
 		var lookup = makeLookup();
-		var objs = [
+		var objs:Array<Dynamic> = [
 			makeObj("z_wave", "LETrigger", "PROXIMITY_TRIGGER", 10, 30, 80),
 			makeObj("or1", "LETriggerGate", "OR_GATE"),
 			makeObj("tm1", "LETrigger", "AUTO_TIMER_TRIGGER"),
@@ -251,22 +242,20 @@ class TestSuite {
 			makeObj("ng_phase2", "LETriggerGate", "NOT_GATE"),
 			makeObj("spikes", "LETriggerable", "NORDIC_SPIKES", 50, 30)
 		];
-		var links = [
-			new Link("z_wave", "or1"), new Link("or1", "tm1"), new Link("tm1", "ng_phase"), new Link("ng_phase", "spikes"),
-			new Link("or1", "ng_off"), new Link("ng_off", "tm2"), new Link("tm2", "ng_phase2"), new Link("ng_phase2", "spikes")
+		var links:Array<Dynamic> = [
+			makeLink("z_wave", "or1"), makeLink("or1", "tm1"), makeLink("tm1", "ng_phase"), makeLink("ng_phase", "spikes"),
+			makeLink("or1", "ng_off"), makeLink("ng_off", "tm2"), makeLink("tm2", "ng_phase2"), makeLink("ng_phase2", "spikes")
 		];
-		var graph = TileGraph.fromObjects(objs, links, lookup);
-		var rt = new FloorRuntime();
-		rt.loadAnalysis([new TileInfo("default", 0, 0)], LibraryAnalysis.fromGraph(graph, lookup), lookup, false);
-		var zIdx = findHazardAt(rt, 10, 30, false);
-		check(zIdx >= 0, "Bug3: dual-parity timer zone emitted");
-		eq(rt.heffect[zIdx], EffectKind.TRAP, "Bug3: effect is TRAP");
-		eq(rt.hsummary[zIdx], "Spike Trap", "Bug3: normalized Spike Trap with no contradictory Disarms Trap");
+		var hazards = Ring.buildFloor([new TileInfo("default", 0, 0)], makeAnalysis("default", objs, links), lookup);
+		var z = findHazardAt(hazards, 10, 30, false);
+		check(z != null, "Bug3: dual-parity timer zone emitted");
+		eq(z.effect, EffectKind.TRAP, "Bug3: effect is TRAP");
+		eq(z.summary, "Spike Trap", "Bug3: normalized Spike Trap with no contradictory Disarms Trap");
 	}
 
 	static function testCorpusBug4And5NamesBarrelsAndSecretWalls():Void {
 		var lookup = makeLookup();
-		var objs = [
+		var objs:Array<Dynamic> = [
 			makeObj("z_local", "LETrigger", "PROXIMITY_TRIGGER", 100, 100, 70),
 			makeObj("sui_local", "LETrigger", "NPC_SUICIDE_TRIGGER", 100, 100, 0, "b_local"),
 			makeObj("b_local", "LENPC", "NORDIC_VILLAGE_EXPLODING_BARREL", 110, 100),
@@ -289,43 +278,41 @@ class TestSuite {
 			makeObj("ng_st", "LETriggerGate", "NOT_GATE"),
 			makeObj("kill_all", "LETriggerable", "FLOOR_KILL_ALL_NPCS", 810, 100)
 		];
-		var links = [
-			new Link("z_local", "sui_local"), new Link("z_remote", "sui_rem"),
-			new Link("z_dino", "lt_cave"), new Link("lt_cave", "gen_fod"), new Link("lt_cave", "gen_bru"),
-			new Link("w_sw", "ng_sw"), new Link("ng_sw", "gen_sw"),
-			new Link("w_cage", "gen_fod"), new Link("w_stat", "ng_st"), new Link("ng_st", "kill_all")
+		var links:Array<Dynamic> = [
+			makeLink("z_local", "sui_local"), makeLink("z_remote", "sui_rem"),
+			makeLink("z_dino", "lt_cave"), makeLink("lt_cave", "gen_fod"), makeLink("lt_cave", "gen_bru"),
+			makeLink("w_sw", "ng_sw"), makeLink("ng_sw", "gen_sw"),
+			makeLink("w_cage", "gen_fod"), makeLink("w_stat", "ng_st"), makeLink("ng_st", "kill_all")
 		];
-		var graph = TileGraph.fromObjects(objs, links, lookup);
-		var rt = new FloorRuntime();
-		rt.loadAnalysis([new TileInfo("default", 0, 0)], LibraryAnalysis.fromGraph(graph, lookup), lookup, false);
+		var hazards = Ring.buildFloor([new TileInfo("default", 0, 0)], makeAnalysis("default", objs, links), lookup);
 
-		check(findHazardAt(rt, 100, 100, false) < 0, "Bug5: local 1-barrel fuse suppressed");
-		var rem = findHazardAt(rt, 300, 100, false);
-		check(rem >= 0, "Bug5: remote bomb plate kept");
-		eq(rt.heffect[rem], EffectKind.TRAP, "Bug5: remote bomb plate is TRAP");
-		eq(rt.hsummary[rem], "Exploding Barrels", "Bug5: remote bomb plate summary");
+		check(findHazardAt(hazards, 100, 100, false) == null, "Bug5: local 1-barrel fuse suppressed");
+		var rem = findHazardAt(hazards, 300, 100, false);
+		check(rem != null, "Bug5: remote bomb plate kept");
+		eq(rem.effect, EffectKind.TRAP, "Bug5: remote bomb plate is TRAP");
+		eq(rem.summary, "Exploding Barrels", "Bug5: remote bomb plate summary");
 
-		var dino = findHazardAt(rt, 500, 100, false);
-		check(dino >= 0, "Bug5: PROXIMITY -> NPC_LIFE_TRIGGER recovered");
-		eq(rt.hsummary[dino], "3x Bruiser + 3x Fodder", "Bug4: deterministic Bruiser > Fodder ordering");
+		var dino = findHazardAt(hazards, 500, 100, false);
+		check(dino != null, "Bug5: PROXIMITY -> NPC_LIFE_TRIGGER recovered");
+		eq(dino.summary, "3x Bruiser + 3x Fodder", "Bug4: deterministic Bruiser > Fodder ordering");
 
-		check(findHazardAt(rt, 600, 100, true) < 0, "DOOR species secret wall excluded");
+		check(findHazardAt(hazards, 600, 100, true) == null, "DOOR species secret wall excluded");
 
-		var cage = findHazardAt(rt, 700, 100, true);
-		check(cage >= 0, "Iron Cage prop emitted");
-		check((rt.hflags[cage] & FloorRuntime.HF_PROP_HIT) != 0, "NPC_DAMAGE_TRIGGER sets HF_PROP_HIT");
-		eq(rt.hlabel[cage], "Iron Cage", "Bug4: Ironcage -> Iron Cage");
+		var cage = findHazardAt(hazards, 700, 100, true);
+		check(cage != null, "Iron Cage prop emitted");
+		check(cage.has(Hazard.HF_PROP_HIT), "NPC_DAMAGE_TRIGGER sets HF_PROP_HIT");
+		eq(cage.label, "Iron Cage", "Bug4: Ironcage -> Iron Cage");
 
-		var stat = findHazardAt(rt, 800, 100, true);
-		check(stat >= 0, "King Statue prop emitted");
-		eq(rt.hlabel[stat], "King Statue", "Bug4: Kingstatue -> King Statue");
-		eq(rt.hsummary[stat], "Clears Enemies", "Bug4: FLOOR_KILL_ALL_NPCS -> Clears Enemies");
-		eq(rt.heffect[stat], EffectKind.GATE, "Bug4: Clears Enemies is GATE");
+		var stat = findHazardAt(hazards, 800, 100, true);
+		check(stat != null, "King Statue prop emitted");
+		eq(stat.label, "King Statue", "Bug4: Kingstatue -> King Statue");
+		eq(stat.summary, "Clears Enemies", "Bug4: FLOOR_KILL_ALL_NPCS -> Clears Enemies");
+		eq(stat.effect, EffectKind.GATE, "Bug4: Clears Enemies is GATE");
 	}
 
-	static function testUnifiedFloorRuntimeSafeBubbleAndBrokenExpiry():Void {
+	static function testHazardLifecycleBrokenExpiryAndSecretRoomReuse():Void {
 		var lookup = makeLookup();
-		var objs = [
+		var objs:Array<Dynamic> = [
 			makeObj("z1", "LETrigger", "PROXIMITY_TRIGGER", 200, 0, 50, "", "", 1, true),
 			makeObj("sp1", "LETriggerable", "CASTLE_SPIKES", 210, 0),
 			makeObj("z2", "LETrigger", "PROXIMITY_TRIGGER", 500, 0, 40, "", "", 1, true),
@@ -334,79 +321,49 @@ class TestSuite {
 			makeObj("wp1", "LETrigger", "NPC_LIFE_TRIGGER", 350, 0, 0, "p1"),
 			makeObj("ng_p", "LETriggerGate", "NOT_GATE")
 		];
-		var links = [
-			new Link("z1", "sp1"), new Link("z2", "g2"), new Link("wp1", "ng_p"), new Link("ng_p", "g2")
+		var links:Array<Dynamic> = [
+			makeLink("z1", "sp1"), makeLink("z2", "g2"), makeLink("wp1", "ng_p"), makeLink("ng_p", "g2")
 		];
-		var graph = TileGraph.fromObjects(objs, links, lookup);
-		var analysis = LibraryAnalysis.fromGraph(graph, lookup, "t1");
+		var analysis = makeAnalysis("t1", objs, links);
+		var hazards = Ring.buildFloor([new TileInfo("t1", 0, 0)], analysis, lookup);
 
-		var rt = new FloorRuntime();
-		rt.loadAnalysis([new TileInfo("t1", 0, 0)], analysis, lookup, false);
-		eq(rt.ringCount, 2, "Unified SoA: 2 rings");
-		eq(rt.hazardCount, 3, "Unified SoA: 2 rings + 1 prop = 3 hazards");
-		near(rt.hx[0], 200.0, 1e-6, "SoA hx[0]");
-		near(rt.hradius[0], 50.0, 1e-6, "SoA hradius[0]");
-		near(rt.hradiusSq[0], 2500.0, 1e-6, "SoA hradiusSq[0]");
-		eq(rt.heffect[1], EffectKind.AMBUSH, "SoA heffect[1]");
-		check((rt.hflags[2] & FloorRuntime.HF_PROP) != 0, "Index 2 is prop hazard");
-		check(rt.heroBubbleValid[0] == 0, "safe bubble starts invalid");
-		check(rt.findTargetHead("CASTLE_SPIKES", 210.0, 0.0) >= 0, "O(1) target placement index resolves spike");
-		check(rt.findPropHead("CASTLE_PRISON_SMASH_IRONCAGE_A", 350.0, 0.0) == 2, "O(1) prop placement index resolves cage");
-		rt.clearDirty(FloorRuntime.DIRTY_ALL);
+		eq(countRings(hazards), 2, "Unified Hazard: 2 rings");
+		eq(hazards.length, 3, "Unified Hazard: 2 rings + 1 prop = 3 hazards");
+		var r0 = hazards[0]; var r1 = hazards[1]; var p0 = hazards[2];
+		near(r0.x, 200.0, 1e-6, "Hazard x");
+		near(r0.radius, 50.0, 1e-6, "Hazard radius");
+		near(r0.radiusSq, 2500.0, 1e-6, "Hazard radiusSq");
+		eq(r1.effect, EffectKind.AMBUSH, "Ring 1 effect is AMBUSH");
+		check(p0.isProp && p0.has(Hazard.HF_PROP), "Index 2 is prop hazard");
+		eq(r0.targets.length, 1, "Ring 0 has 1 TargetRef");
+		eq(r0.targets[0].constant, "CASTLE_SPIKES", "Ring 0 target constant");
 
-		var hx:Array<Float> = [0.0]; var hy:Array<Float> = [0.0];
-		check(rt.step(1000, hx, hy, 1, 1), "First step runs full scan");
-		check(rt.heroBubbleValid[0] != 0, "Safe bubble armed");
-		near(rt.heroSafeR[0], 150.0, 1e-5, "Safe bubble radius equals exact min boundary distance 150");
-		check(!rt.isRingInside(0), "Player outside ring 0");
-		eq(rt.dirty, 0, "No state change -> dirty == 0");
+		// Trigger one-shot non-gen trap
+		r0.inside = true; r0.hadHero = true; r0.enterMs = 1000;
+		check(r0.recomputeStatus(1000), "One-shot non-gen trap changes status on step");
+		eq(r0.status, Hazard.STATUS_CLEARED, "One-shot non-gen trap settles to CLEARED");
 
-		hx[0] = 100.0;
-		check(!rt.step(1016, hx, hy, 1, 1), "Inside safe bubble skips scan");
-		eq(rt.bubbleSkips, 1, "bubbleSkips == 1");
-		hx[0] = 149.0;
-		check(!rt.step(1032, hx, hy, 1, 1), "149 < 150 still skipped");
-		eq(rt.bubbleSkips, 2, "bubbleSkips == 2");
+		// Prop lifecycle & broken memory expiry
+		p0.markPropLive(350.0, 0.0);
+		check(p0.propLive, "Prop marked live");
+		p0.markPropBroken(350.0, 0.0, 2000);
+		check(!p0.propLive, "Broken prop no longer live");
+		check(p0.isBrokenMemory(8499), "Broken memory active before 6500ms");
+		check(!p0.isBrokenMemory(8500), "Broken memory expires cleanly at 6500ms");
 
-		hx[0] = 150.0;
-		check(rt.step(1048, hx, hy, 1, 1), "Boundary crossing triggers scan");
-		check(rt.isRingInside(0), "Ring 0 entry detected");
-		eq(rt.hstatus[0], FloorRuntime.STATUS_CLEARED, "One-shot non-gen trap settles to CLEARED");
-		check(rt.hasDirty(FloorRuntime.DIRTY_RINGS | FloorRuntime.DIRTY_HUD), "State change marks dirty");
-
-		// Test prop lifecycle & broken memory expiry inside unified SoA
-		rt.markPropLive(2, 350.0, 0.0);
-		check((rt.hbits[2] & FloorRuntime.HB_PROP_LIVE) != 0, "Prop marked live");
-		rt.markPropBroken(2, 350.0, 0.0, 2000);
-		check((rt.hbits[2] & FloorRuntime.HB_PROP_BROKEN) != 0, "Prop marked broken");
-		check(rt.hasBrokenMemory(), "Broken memory scheduled");
-		rt.step(8499, hx, hy, 1, 1);
-		check((rt.hbits[2] & FloorRuntime.HB_PROP_BROKEN) != 0, "Broken memory still active before 6500ms");
-		rt.step(8500, hx, hy, 1, 1);
-		check((rt.hbits[2] & FloorRuntime.HB_PROP_BROKEN) == 0, "Broken memory expires cleanly at 6500ms");
-		check(!rt.hasBrokenMemory(), "nextExpireMs cleared");
-
-		// Test secret-room reveal preservation + O(Z+P) remap for BOTH rings and props
-		var remap:Array<Int> = [];
-		rt.loadAnalysis([new TileInfo("t1", 0, 0), new TileInfo("t1", 900, 0)], analysis, lookup, true, remap);
-		eq(rt.ringCount, 4, "Secret room added 2 more rings");
-		eq(rt.hazardCount, 6, "Secret room added 2 more rings + 1 more prop");
-		eq(rt.hstatus[0], FloorRuntime.STATUS_CLEARED, "Cleared ring 0 preserved across reveal");
-		eq(remap[0], 0, "Remap tracks ring 0 -> 0");
-		eq(remap[2], 4, "Remap tracks prop 2 -> 4 after ring partition grew");
-		check(rt.heroBubbleValid[0] == 0, "Safe bubble invalidated on reveal");
-
-		rt.clearDirty(FloorRuntime.DIRTY_ALL);
-		rt.commitHudBubble(0.0, 0.0, 80.0);
-		check(rt.canSkipHudScan(50.0, 0.0), "HUD safe bubble skips inside 80px");
-		check(!rt.canSkipHudScan(80.0, 0.0), "HUD safe bubble exits at 80px");
-		rt.markDirty(FloorRuntime.DIRTY_PROPS);
-		check(!rt.canSkipHudScan(0.0, 0.0), "DIRTY_PROPS overrides HUD safe bubble");
+		// Secret-room reveal reuses EXACT same Hazard instances (zero index remapping!)
+		var after = Ring.buildFloor([new TileInfo("t1", 0, 0), new TileInfo("t1", 900, 0)], analysis, lookup, hazards);
+		eq(countRings(after), 4, "Secret room added 2 more rings");
+		eq(after.length, 6, "Secret room added 2 more rings + 1 more prop");
+		check(after[0] == r0, "Existing ring 0 object reused verbatim");
+		check(after[1] == r1, "Existing ring 1 object reused verbatim");
+		check(after[4] == p0, "Existing prop object reused verbatim at new partition slot");
+		eq(after[0].status, Hazard.STATUS_CLEARED, "Cleared ring 0 state preserved across reveal");
 	}
 
-	static function testCoopMultiHeroSafeBubblesAndLateJoinGate():Void {
+	static function testLateJoinGateAndDisarmSafety():Void {
 		var lookup = makeLookup();
-		var objs = [
+		var objs:Array<Dynamic> = [
 			makeObj("z_all", "LETrigger", "PROXIMITY_ALL_HERO", 200, 0, 50, "", "", 1, false),
 			makeObj("sp_all", "LETriggerable", "CASTLE_SPIKES", 210, 0),
 			makeObj("z_gate", "LETrigger", "PROXIMITY_TRIGGER", 600, 0, 50, "", "", 1, true),
@@ -416,59 +373,88 @@ class TestSuite {
 			makeObj("ng_d", "LETriggerGate", "NOT_GATE"),
 			makeObj("sp_d", "LETriggerable", "CASTLE_SPIKES", 920, 0)
 		];
-		var links = [
-			new Link("z_all", "sp_all"), new Link("z_gate", "ng_g"), new Link("ng_g", "g1"),
-			new Link("z_dis", "ng_d"), new Link("ng_d", "sp_d")
+		var links:Array<Dynamic> = [
+			makeLink("z_all", "sp_all"), makeLink("z_gate", "ng_g"), makeLink("ng_g", "g1"),
+			makeLink("z_dis", "ng_d"), makeLink("ng_d", "sp_d")
 		];
-		var rt = new FloorRuntime();
-		rt.loadAnalysis([new TileInfo("t", 0, 0)], LibraryAnalysis.fromGraph(TileGraph.fromObjects(objs, links, lookup), lookup, "t"), lookup, false);
+		var hazards = Ring.buildFloor([new TileInfo("t", 0, 0)], makeAnalysis("t", objs, links), lookup);
+		var zAll = hazards[0]; var zGate = hazards[1]; var zDis = hazards[2];
 
-		// Late-join already-opened one-shot gate clears without HB_HAD_HERO; DISARM ring does NOT falsely clear.
-		rt.htargetTotal[1] = 1; rt.htargetMatched[1] = 1;
-		check(rt.recomputeRingStatus(1, 1000), "Late-join one-shot opened gate immediately clears");
-		eq(rt.hstatus[1], FloorRuntime.STATUS_CLEARED, "Gate ring is CLEARED on late-join");
-		rt.htargetTotal[2] = 1; rt.htargetMatched[2] = 1;
-		check(!rt.recomputeRingStatus(2, 1000), "DISARM ring does not falsely clear without HB_HAD_HERO");
-		eq(rt.hstatus[2], FloorRuntime.STATUS_ARMED, "DISARM ring stays ARMED");
+		check(zAll.has(Hazard.HF_ALL_HERO), "PROXIMITY_ALL_HERO sets HF_ALL_HERO");
+		eq(zAll.label, "Floor Ring (All Hero)", "PROXIMITY_ALL_HERO label");
 
-		// 2-hero co-op per-hero safe bubbles + 4-bit hheroMask + PROXIMITY_ALL_HERO
-		var hx:Array<Float> = [0.0, 400.0]; var hy:Array<Float> = [0.0, 0.0];
-		check(rt.step(1000, hx, hy, 2, 101), "Co-op initial step builds both bubbles");
-		near(rt.heroSafeR[0], 150.0, 1e-5, "Hero 0 safe radius == 150");
-		near(rt.heroSafeR[1], 150.0, 1e-5, "Hero 1 safe radius == 150");
-		hx[0] = 50.0; hx[1] = 350.0;
-		check(!rt.step(1016, hx, hy, 2, 101), "Co-op both heroes inside safe bubbles -> O(1) skip!");
-		eq(rt.bubbleSkips, 1, "Co-op bubbleSkips == 1");
-		// Hero 0 enters ALL_HERO ring while Hero 1 stays outside -> still not inside ALL_HERO, Hero 1 bubble untouched!
-		hx[0] = 200.0;
-		check(rt.step(1032, hx, hy, 2, 101), "Hero 0 exits bubble -> only hero 0 rescanned");
-		eq(rt.hheroMask[0], 1, "Hero 0 bit set in hheroMask[0]");
-		check(!rt.isRingInside(0), "ALL_HERO ring not active with only 1 of 2 heroes");
-		near(rt.heroAnchorX[1], 400.0, 1e-5, "Hero 1 bubble anchor preserved untouched");
-		// Hero 1 now joins Hero 0 inside ALL_HERO ring -> both bits set -> active!
-		hx[1] = 200.0;
-		check(rt.step(1048, hx, hy, 2, 101), "Hero 1 enters ring 0");
-		eq(rt.hheroMask[0], 3, "Both hero bits set in hheroMask[0]");
-		check(rt.isRingInside(0), "ALL_HERO ring active when all live heroes inside");
+		// Late-join already-opened one-shot gate clears without hadHero; DISARM ring does NOT falsely clear.
+		zGate.targetTotal = 1; zGate.targetMatched = 1;
+		check(zGate.recomputeStatus(1000), "Late-join one-shot opened gate immediately clears");
+		eq(zGate.status, Hazard.STATUS_CLEARED, "Gate ring is CLEARED on late-join");
+
+		zDis.targetTotal = 1; zDis.targetMatched = 1;
+		check(!zDis.recomputeStatus(1000), "DISARM ring does not falsely clear without hadHero");
+		eq(zDis.status, Hazard.STATUS_ARMED, "DISARM ring stays ARMED");
 	}
 
-	static function findHazardAt(rt:FloorRuntime, x:Float, y:Float, isProp:Bool):Int {
-		var start = isProp ? rt.ringCount : 0;
-		var end = isProp ? rt.hazardCount : rt.ringCount;
-		for (i in start...end) if (Math.abs(rt.hx[i] - x) < 0.5 && Math.abs(rt.hy[i] - y) < 0.5) return i;
-		return -1;
+	static function testPhase2KillGatePartialSpawnsAndLockLatch():Void {
+		var lookup = makeLookup();
+		var objs:Array<Dynamic> = [
+			// Case 1: Castle Prison EXIT_TILE pattern (MINIBOSSx3 unlocks gate; FODDERx10 is optional; P1 spikes excluded from unlock targets)
+			makeObj("z_exit", "LETrigger", "PROXIMITY_TRIGGER", 100, 0, 180, "", "", 1, true),
+			makeObj("g_req", "LENPCGeneratorWithAllSpawnsDeadTrigger", "NPC_GENERATOR_ALL_SPAWNS_DEAD_TRIGGER", 120, 0, 0, "", "MINIBOSS", 3),
+			makeObj("g_opt1", "LENPCGenerator", "NPC_GENERATOR", 130, 0, 0, "", "FODDER", 5),
+			makeObj("g_opt2", "LENPCGenerator", "NPC_GENERATOR", 140, 0, 0, "", "FODDER", 5),
+			makeObj("sp_side", "LETriggerable", "CASTLE_SPIKES", 150, 0),
+			makeObj("ng_exit", "LETriggerGate", "NOT_GATE"),
+			makeObj("exit_gate", "LETriggerable", "CASTLE_EXITGATE", 200, 0),
+			// Case 2: Arena Gauntlet lock-until-dead AND_GATE latch (self-locked jail gate excluded from unlockTargets so it doesn't falsely pre-clear)
+			makeObj("z_jail", "LETrigger", "PROXIMITY_TRIGGER", 500, 0, 100, "", "", 1, true),
+			makeObj("g_wave", "LENPCGeneratorWithAllSpawnsDeadTrigger", "NPC_GENERATOR_ALL_SPAWNS_DEAD_TRIGGER", 520, 0, 0, "", "RAPTOR", 4),
+			makeObj("ng_wave", "LETriggerGate", "NOT_GATE"),
+			makeObj("and_lock", "LETriggerGate", "AND_GATE"),
+			makeObj("ng_jail", "LETriggerGate", "NOT_GATE"),
+			makeObj("jail_gate", "LETriggerable", "CASTLE_EXITGATE", 560, 0)
+		];
+		var links:Array<Dynamic> = [
+			makeLink("z_exit", "g_req"), makeLink("z_exit", "g_opt1"), makeLink("z_exit", "g_opt2"), makeLink("z_exit", "sp_side"),
+			makeLink("g_req", "ng_exit"), makeLink("ng_exit", "exit_gate"),
+			makeLink("z_jail", "g_wave"), makeLink("z_jail", "and_lock"),
+			makeLink("g_wave", "ng_wave"), makeLink("ng_wave", "and_lock"),
+			makeLink("and_lock", "ng_jail"), makeLink("ng_jail", "jail_gate")
+		];
+		var hazards = Ring.buildFloor([new TileInfo("t", 0, 0)], makeAnalysis("t", objs, links), lookup);
+
+		var exit = findHazardAt(hazards, 100, 0, false);
+		check(exit != null, "Phase2: Castle Prison exit ring emitted");
+		check(exit.has(Hazard.HF_UNLOCKS_GATE), "Phase2: HF_UNLOCKS_GATE set");
+		eq(exit.effect, EffectKind.BOSS, "Phase2: BOSS effect preserved");
+		eq(exit.generators.length, 1, "Phase2: only required MINIBOSS generator tracked (optional FODDER excluded)");
+		eq(exit.summary, "Kill 3x Mini-Boss -> Gate + Spike Trap", "Phase2: concise required-kill gate + side trap summary");
+		eq(exit.targets.length, 1, "Phase2: only downstream Exit Gate tracked (side P1 spikes excluded)");
+		eq(exit.targets[0].constant, "CASTLE_EXITGATE", "Phase2: Exit Gate constant");
+
+		// Gate opening immediately clears ring even if surviving spawns remain (e.g. Nordic Caves 15s failsafe or late-join)
+		exit.liveSpawns = 5; exit.targetTotal = 1; exit.targetMatched = 0;
+		exit.recomputeStatus(1000);
+		eq(exit.status, Hazard.STATUS_ACTIVE, "Phase2: ACTIVE while gate still closed and spawns alive");
+		exit.targetMatched = 1;
+		exit.recomputeStatus(1050);
+		eq(exit.status, Hazard.STATUS_CLEARED, "Phase2: gate opening immediately clears ring despite surviving spawns");
+
+		var jail = findHazardAt(hazards, 500, 0, false);
+		check(jail != null, "LockLatch: Arena Gauntlet jail ring emitted");
+		check(jail.has(Hazard.HF_UNLOCKS_GATE), "LockLatch: Phase 2 unlocks jail gate on wave death");
+		eq(jail.targets.length, 0, "LockLatch: self-locked jail gate excluded from unlockTargets (never falsely pre-clears)");
+		eq(jail.summary, "Kill 4x Raptor -> Gate + Locks Gate", "LockLatch: reports Locks Gate on step instead of false Opens Gate");
 	}
 
 	static function main():Void {
-		testFloorState();
 		testEffectLatticeTiersAndGameMaster();
 		testDashPattern();
 		testCorpusBug1PressurePlatesAndGameMasterLabels();
 		testCorpusBug2SuicideChaining();
 		testCorpusBug3TimerParityAndDedup();
 		testCorpusBug4And5NamesBarrelsAndSecretWalls();
-		testUnifiedFloorRuntimeSafeBubbleAndBrokenExpiry();
-		testCoopMultiHeroSafeBubblesAndLateJoinGate();
+		testHazardLifecycleBrokenExpiryAndSecretRoomReuse();
+		testLateJoinGateAndDisarmSafety();
+		testPhase2KillGatePartialSpawnsAndLockLatch();
 
 		Sys.println("TestSuite: " + passed + " passed, " + failed + " failed.");
 		if (failed > 0) Sys.exit(1);

@@ -5,7 +5,6 @@ import brain.camera.Camera;
 import brain.starling.StarlingLayer;
 import distributedObjects.DistributedDungeonFloor;
 import distributedObjects.NPCGameObject;
-import mods.proximity_circle.FloorRuntime;
 import mods.proximity_circle.Main;
 import mods.proximity_circle.Ring;
 import mods.proximity_circle.ui.Circles;
@@ -15,17 +14,16 @@ import starling.display.Quad;
 import starling.styles.MeshStyle;
 
 private class TrackedProp {
-	public var idInt:Int; public var hazardIdx:Int; public var npc:NPCGameObject;
+	public var idInt:Int; public var hazard:Hazard; public var npc:NPCGameObject;
 	public var renderer:Null<ActorRenderer>; public var phaseMs:Int; public var initialHp:UInt;
 	public var maxDim:Float = 220.0; public var badgeLift:Float = 86.0;
 	public var wasHitTriggered:Bool = false; public var lastGlint:Float = -1.0; public var badgeBatch:Null<MeshBatch> = null;
-	public function new(idInt:Int, hazardIdx:Int, npc:NPCGameObject, renderer:Null<ActorRenderer>, phaseMs:Int, initialHp:UInt) {
-		this.idInt = idInt; this.hazardIdx = hazardIdx; this.npc = npc;
-		this.renderer = renderer; this.phaseMs = phaseMs; this.initialHp = initialHp;
+	public function new(idInt:Int, hazard:Hazard, npc:NPCGameObject, renderer:Null<ActorRenderer>, phaseMs:Int, initialHp:UInt) {
+		this.idInt = idInt; this.hazard = hazard; this.npc = npc; this.renderer = renderer; this.phaseMs = phaseMs; this.initialHp = initialHp;
 	}
 }
 
-/** Pure visual renderer for destructible trap props (O(1) npcId dispatch & placement lookup, state owned by `FloorRuntime`). */
+/** Visual renderer for destructible trap props (direct `Hazard` reference, O(1) `byNpc` dispatch, zero index remapping). */
 class PropHighlight {
 	static final RIM_ENEMY_COLOR:UInt = 0xB84A44; static final TINT_ENEMY_COLOR:UInt = 0xD95B52;
 	static final TINT_BOSS_COLOR:UInt = 0xC95A7E; static final BADGE_RIM_COLOR:UInt = 0x2E2723;
@@ -35,124 +33,112 @@ class PropHighlight {
 	static final RATTLE_DIST_SQ:Float = 48400.0; static final RATTLE_PERIOD_MS:Int = 1200; static final RATTLE_BURST_MS:Int = 180;
 	static final POS_TOLERANCE:Float = 0.5; static final CAMERA_CULL_MARGIN:Float = 350.0;
 
-	var entries:Array<TrackedProp> = []; var entryIndexByNpc:Map<Int, Int> = new Map();
+	var entries:Array<TrackedProp> = []; var byNpc:Map<Int, TrackedProp> = new Map();
 	var animCount:Int = 0; var overlayLayer:Null<StarlingLayer> = null; var isVisible:Bool = true;
 
 	public function new() {}
 	public function hasActive():Bool return animCount > 0;
 	public function resetForFloor(visible:Bool, overlay:Null<StarlingLayer> = null):Void { clear(); isVisible = visible; overlayLayer = overlay; }
 
-	public function onFloorReload(oldToNew:Array<Int>, visible:Bool, overlay:Null<StarlingLayer>, runtime:FloorRuntime):Void {
+	public function onFloorReload(visible:Bool, overlay:Null<StarlingLayer>):Void {
 		overlayLayer = overlay; var i = entries.length - 1;
 		while (i >= 0) {
 			var e:TrackedProp = entries[i];
-			var m = (e.hazardIdx >= 0 && e.hazardIdx < oldToNew.length) ? oldToNew[e.hazardIdx] : -1;
-			if (m >= runtime.ringCount && m < runtime.hazardCount && isAliveProp(e.npc)) {
-				e.hazardIdx = m;
+			if (isAliveProp(e.npc)) {
 				if (overlay != null && (e.badgeBatch == null || e.badgeBatch.parent == null)) {
-					buildWorldSignifiers(e, runtime);
-					if (e.wasHitTriggered && e.badgeBatch != null) e.badgeBatch.alpha = 0.28;
+					buildWorldSignifiers(e); if (e.wasHitTriggered && e.badgeBatch != null) e.badgeBatch.alpha = 0.28;
 				}
-			} else swapPopEntry(i);
+			} else dropEntry(i);
 			i--;
 		}
-		if (visible != isVisible) setVisible(visible, runtime);
+		if (visible != isVisible) setVisible(visible);
 	}
 
-	public function tryTrack(npc:Null<NPCGameObject>, runtime:FloorRuntime):Bool {
+	public function tryTrack(npc:Null<NPCGameObject>, hazards:Array<Hazard>, ringCount:Int):Bool {
 		if (!isAliveProp(npc)) return false;
 		var npcId:Int = (npc.id : Int);
-		if (entryIndexByNpc.exists(npcId)) return true;
+		if (byNpc.exists(npcId)) return true;
 		var constant = npc.actorData == null ? null : npc.actorData.constant;
 		if (constant == null) return false;
-		var npcX = npc.positionX; var npcY = npc.positionY; var matchedIdx = -1;
-		var h = runtime.findPropHead(constant, npcX, npcY);
-		while (h >= 0) {
-			if ((runtime.hbits[h] & FloorRuntime.HB_PROP_LIVE) == 0 && Math.abs(npcX - runtime.hx[h]) < POS_TOLERANCE
-				&& Math.abs(npcY - runtime.hy[h]) < POS_TOLERANCE) { matchedIdx = h; break; }
-			h = runtime.propNextByPos[h];
+		var npcX = npc.positionX; var npcY = npc.positionY; var matched:Null<Hazard> = null;
+		for (i in ringCount...hazards.length) {
+			var h:Hazard = hazards[i];
+			if (!h.propLive && h.constant == constant && Math.abs(npcX - h.x) < POS_TOLERANCE && Math.abs(npcY - h.y) < POS_TOLERANCE) { matched = h; break; }
 		}
-		if (matchedIdx < 0) return false;
+		if (matched == null) return false;
 
 		var phaseMs = (npcId * 347) % BREAK_PERIOD_MS; if (phaseMs < 0) phaseMs += BREAK_PERIOD_MS;
-		var entry = new TrackedProp(npcId, matchedIdx, npc, propRenderer(npc), phaseMs, npc.hitPoints);
-		if ((runtime.hflags[matchedIdx] & FloorRuntime.HF_PROP_HIT) != 0 && isDamaged(entry)) {
-			entry.wasHitTriggered = true; runtime.markPropHit(matchedIdx);
-		} else animCount = animCount + 1;
-		measureProp(entry); buildWorldSignifiers(entry, runtime);
-		entryIndexByNpc.set(npcId, entries.length); entries.push(entry);
-		runtime.markPropLive(matchedIdx, npcX, npcY);
-		if (isVisible) applyEntry(entry, Lib.getTimer(), runtime);
+		var entry = new TrackedProp(npcId, matched, npc, propRenderer(npc), phaseMs, npc.hitPoints);
+		if (matched.has(Hazard.HF_PROP_HIT) && isDamaged(entry)) { entry.wasHitTriggered = true; matched.status = Hazard.STATUS_ACTIVE; }
+		else animCount = animCount + 1;
+		measureProp(entry); buildWorldSignifiers(entry);
+		entries.push(entry); byNpc.set(npcId, entry); matched.markPropLive(npcX, npcY);
+		if (isVisible) applyEntry(entry, Lib.getTimer())
 		else if (entry.badgeBatch != null && entry.badgeBatch.parent != null) entry.badgeBatch.visible = false;
 		return true;
 	}
 
-	/** O(1) event-driven handler for `"DistributedNPCGameObject.hitPoints"`. */
-	public function onPropHitPoints(npcId:Int, nowMs:Int, runtime:FloorRuntime):Void {
-		var idx = entryIndexByNpc.get(npcId);
-		if (idx == null) return;
-		var entry:TrackedProp = entries[idx];
-		if (!isAliveProp(entry.npc)) { removeEntry(idx, entry, nowMs, runtime); return; }
-		var h = entry.hazardIdx;
-		if (!entry.wasHitTriggered && (runtime.hflags[h] & FloorRuntime.HF_PROP_HIT) != 0 && isDamaged(entry)) {
+	public function onPropHitPoints(npcId:Int, nowMs:Int):Void {
+		var entry = byNpc.get(npcId);
+		if (entry == null) return;
+		if (!isAliveProp(entry.npc)) { removeByRef(entry, nowMs); return; }
+		if (!entry.wasHitTriggered && entry.hazard.has(Hazard.HF_PROP_HIT) && isDamaged(entry)) {
 			entry.wasHitTriggered = true; if (animCount > 0) animCount = animCount - 1;
-			entry.lastGlint = -1.0; runtime.markPropHit(h);
+			entry.lastGlint = -1.0; entry.hazard.status = Hazard.STATUS_ACTIVE;
 			if (isVisible) {
-				if (entry.renderer != null) { applyGlow(entry, entry.renderer, runtime); entry.renderer.clearStatusTint(); }
+				if (entry.renderer != null) { applyGlow(entry, entry.renderer); entry.renderer.clearStatusTint(); }
 				if (entry.badgeBatch != null && entry.badgeBatch.parent != null) { entry.badgeBatch.alpha = 0.28; entry.badgeBatch.x = entry.npc.positionX; }
 			}
 		}
 	}
 
-	public function untrack(id:UInt, nowMs:Int, runtime:FloorRuntime):Void {
-		var npcId:Int = (id : Int); var idx = entryIndexByNpc.get(npcId);
-		if (idx != null) removeEntry(idx, entries[idx], nowMs, runtime);
+	public function untrack(id:UInt, nowMs:Int):Void {
+		var entry = byNpc.get((id : Int));
+		if (entry != null) removeByRef(entry, nowMs);
 	}
 
-	function swapPopEntry(idx:Int):Void {
-		var entry:TrackedProp = entries[idx];
-		if (!entry.wasHitTriggered && animCount > 0) animCount = animCount - 1;
-		cleanupEntry(entry); entryIndexByNpc.remove(entry.idInt);
+	function removeByRef(entry:TrackedProp, nowMs:Int):Void {
+		var npc = entry.npc; var h = entry.hazard;
+		if (npc != null && (npc.isDead() || npc.hitPoints <= 0))
+			h.markPropBroken(npc.hasPosition ? npc.positionX : h.x, npc.hasPosition ? npc.positionY : h.y, nowMs);
+		else h.propLive = false;
+		var idx = entries.indexOf(entry);
+		if (idx >= 0) dropEntry(idx) else { cleanupEntry(entry); byNpc.remove(entry.idInt); }
+	}
+
+	function dropEntry(idx:Int):Void {
+		var e:TrackedProp = entries[idx];
+		if (!e.wasHitTriggered && animCount > 0) animCount = animCount - 1;
+		cleanupEntry(e); byNpc.remove(e.idInt);
 		var last = entries.length - 1;
-		if (idx != last) { var moved:TrackedProp = entries[last]; entries[idx] = moved; entryIndexByNpc.set(moved.idInt, idx); }
+		if (idx != last) entries[idx] = entries[last];
 		entries.pop();
 	}
 
-	function removeEntry(idx:Int, entry:TrackedProp, nowMs:Int, runtime:FloorRuntime):Void {
-		var npc = entry.npc; var h = entry.hazardIdx;
-		if (h >= runtime.ringCount && h < runtime.hazardCount) {
-			if (npc != null && (npc.isDead() || npc.hitPoints <= 0))
-				runtime.markPropBroken(h, npc.hasPosition ? npc.positionX : runtime.hx[h], npc.hasPosition ? npc.positionY : runtime.hy[h], nowMs);
-			else runtime.markPropGone(h);
-		}
-		swapPopEntry(idx);
-	}
-
-	public function setVisible(visible:Bool, runtime:Null<FloorRuntime> = null):Void {
+	public function setVisible(visible:Bool):Void {
 		isVisible = visible; var nowMs = Lib.getTimer();
 		for (i in 0...entries.length) {
 			var e:TrackedProp = entries[i]; var b = e.badgeBatch;
-			if (visible && isAliveProp(e.npc) && runtime != null) {
-				syncRenderer(e); e.lastGlint = -1.0; if (b != null && b.parent != null) b.visible = true; applyEntry(e, nowMs, runtime);
+			if (visible && isAliveProp(e.npc)) {
+				syncRenderer(e); e.lastGlint = -1.0; if (b != null && b.parent != null) b.visible = true; applyEntry(e, nowMs);
 			} else { clearRenderer(e.renderer); if (b != null && b.parent != null) b.visible = false; }
 		}
 	}
 
-	public function update(nowMs:Int, camera:Null<Camera>, game:Null<DistributedDungeonFloor>, runtime:FloorRuntime):Void {
+	public function update(nowMs:Int, camera:Null<Camera>, game:Null<DistributedDungeonFloor>):Void {
 		if (!isVisible || animCount == 0) return;
 		var avatar = (game == null || game.isDestroyed) ? null : game.activeOwnerAvatar;
 		var hasHero = Main.isLiveActor(avatar); var heroX = hasHero ? avatar.positionX : 0.0; var heroY = hasHero ? avatar.positionY : 0.0;
 		var i = entries.length - 1;
 		while (i >= 0) {
 			var e:TrackedProp = entries[i];
-			if (!isAliveProp(e.npc)) { removeEntry(i, e, nowMs, runtime); i--; continue; }
-			var h = e.hazardIdx;
-			if (syncRenderer(e) && e.renderer != null) applyGlow(e, e.renderer, runtime);
+			if (!isAliveProp(e.npc)) { removeByRef(e, nowMs); i--; continue; }
+			if (syncRenderer(e) && e.renderer != null) applyGlow(e, e.renderer);
 			if (!e.wasHitTriggered) {
-				var px = e.npc.hasPosition ? e.npc.positionX : runtime.hx[h]; var py = e.npc.hasPosition ? e.npc.positionY : runtime.hy[h];
+				var px = e.npc.hasPosition ? e.npc.positionX : e.hazard.x; var py = e.npc.hasPosition ? e.npc.positionY : e.hazard.y;
 				var off = (e.renderer != null && e.renderer.isCulled) || (camera != null && !camera.isInCullView(px, py, CAMERA_CULL_MARGIN));
 				if (!off) {
-					if (e.renderer != null) applyTint(e, e.renderer, nowMs, runtime, false);
+					if (e.renderer != null) applyTint(e, e.renderer, nowMs, false);
 					var b = e.badgeBatch;
 					if (b != null && b.parent != null) {
 						var dx = heroX - px; var dy = heroY - py; var near = hasHero && dx * dx + dy * dy <= RATTLE_DIST_SQ;
@@ -174,7 +160,7 @@ class PropHighlight {
 		clearRenderer(e.renderer); e.renderer = cur; measureProp(e); e.lastGlint = -1.0; return true;
 	}
 
-	public function clear():Void { for (i in 0...entries.length) cleanupEntry(entries[i]); entries.resize(0); entryIndexByNpc = new Map(); animCount = 0; overlayLayer = null; }
+	public function clear():Void { for (i in 0...entries.length) cleanupEntry(entries[i]); entries.resize(0); byNpc = new Map(); animCount = 0; overlayLayer = null; }
 	static function isAliveProp(npc:Null<NPCGameObject>):Bool return npc != null && !npc.isDestroyed && !npc.isDead() && npc.hitPoints > 0 && npc.actorData != null && npc.actorData.gMActor != null && npc.isProp;
 	static function isDamaged(e:TrackedProp):Bool { var n = e.npc; if (n.hitPoints < e.initialHp) return true; var m = Std.int(n.maxHitPoints); return m > 1 && n.hitPoints < (m : UInt); }
 	static function propRenderer(npc:Null<NPCGameObject>):Null<ActorRenderer> return (npc == null || npc.actorView == null) ? null : npc.actorView.bodyAnimRenderer;
@@ -193,11 +179,11 @@ class PropHighlight {
 		if (e.badgeBatch != null) { if (e.badgeBatch.parent != null) e.badgeBatch.removeFromParent(true); e.badgeBatch = null; }
 	}
 
-	function buildWorldSignifiers(e:TrackedProp, runtime:FloorRuntime):Void {
+	function buildWorldSignifiers(e:TrackedProp):Void {
 		if (overlayLayer == null) return;
-		var h = e.hazardIdx;
-		var b = buildOverheadBadgeBatch(EffectKind.isBoss(runtime.heffect[h]), (runtime.hflags[h] & FloorRuntime.HF_HAS_GEN) != 0);
-		b.x = e.npc.hasPosition ? e.npc.positionX : runtime.hx[h]; b.y = (e.npc.hasPosition ? e.npc.positionY : runtime.hy[h]) - e.badgeLift;
+		var h = e.hazard;
+		var b = buildOverheadBadgeBatch(EffectKind.isBoss(h.effect), h.has(Hazard.HF_HAS_GEN));
+		b.x = e.npc.hasPosition ? e.npc.positionX : h.x; b.y = (e.npc.hasPosition ? e.npc.positionY : h.y) - e.badgeLift;
 		b.alpha = 0.65; b.visible = isVisible; overlayLayer.addChild(b); e.badgeBatch = b;
 	}
 
@@ -241,9 +227,9 @@ class PropHighlight {
 		Circles.setQuadSplit(q, c, a, c, a); Circles.pushQuad(b, q, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x0 - nx, y0 - ny, x1 - nx, y1 - ny);
 	}
 
-	static function applyTint(e:TrackedProp, r:ActorRenderer, nowMs:Int, runtime:FloorRuntime, force:Bool):Void {
-		var h = e.hazardIdx; var isBoss = EffectKind.isBoss(runtime.heffect[h]);
-		var per = (!isBoss && (runtime.hflags[h] & FloorRuntime.HF_PROP_HIT) != 0) ? HIT_PERIOD_MS : BREAK_PERIOD_MS;
+	static function applyTint(e:TrackedProp, r:ActorRenderer, nowMs:Int, force:Bool):Void {
+		var isBoss = EffectKind.isBoss(e.hazard.effect);
+		var per = (!isBoss && e.hazard.has(Hazard.HF_PROP_HIT)) ? HIT_PERIOD_MS : BREAK_PERIOD_MS;
 		var ph = ((nowMs + e.phaseMs) % per) / per; if (ph < 0.0) ph += 1.0;
 		var wave = isBoss ? (ph >= 0.56 && ph < 0.77 ? pulse((ph - 0.56) / 0.21) : (ph >= 0.78 && ph < 0.98 ? 0.62 * pulse((ph - 0.78) / 0.20) : 0.0))
 			: (ph >= 0.70 ? pulse((ph - 0.70) / 0.30) : 0.0);
@@ -253,17 +239,17 @@ class PropHighlight {
 		}
 	}
 
-	static function applyEntry(e:TrackedProp, nowMs:Int, runtime:FloorRuntime):Void {
+	static function applyEntry(e:TrackedProp, nowMs:Int):Void {
 		if (e.renderer != null) {
-			applyGlow(e, e.renderer, runtime);
-			if (e.wasHitTriggered) { e.renderer.clearStatusTint(); e.lastGlint = -1.0; } else applyTint(e, e.renderer, nowMs, runtime, true);
+			applyGlow(e, e.renderer);
+			if (e.wasHitTriggered) { e.renderer.clearStatusTint(); e.lastGlint = -1.0; } else applyTint(e, e.renderer, nowMs, true);
 		}
 		if (e.wasHitTriggered && e.badgeBatch != null && e.badgeBatch.parent != null) e.badgeBatch.alpha = 0.28;
 	}
 
-	static function applyGlow(e:TrackedProp, r:ActorRenderer, runtime:FloorRuntime):Void {
+	static function applyGlow(e:TrackedProp, r:ActorRenderer):Void {
 		if (e.wasHitTriggered) r.setPersistentGlowFilter(SPENT_GLOW_COLOR, 2.2, 1.4);
-		else if (EffectKind.isBoss(runtime.heffect[e.hazardIdx])) r.setPersistentGlowFilter(Tiers.COLOR_BOSS, 6.0, 2.5);
+		else if (EffectKind.isBoss(e.hazard.effect)) r.setPersistentGlowFilter(Tiers.COLOR_BOSS, 6.0, 2.5);
 		else r.setPersistentGlowFilter(RIM_ENEMY_COLOR, e.maxDim >= LARGE_PROP_PX ? 5.2 : 4.8, e.maxDim >= LARGE_PROP_PX ? 2.2 : 1.8);
 	}
 

@@ -2,7 +2,7 @@
   "id": "proximity_circle",
   "name": "Proximity Circle",
   "description": "Shows floor trap rings, warns about trap objects, and lists nearby hazards in a HUD. Press R to toggle.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "Astra",
   "api": "1.8",
   "drh": "21",

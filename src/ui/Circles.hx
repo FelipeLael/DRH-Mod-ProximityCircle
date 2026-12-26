@@ -1,7 +1,6 @@
 package mods.proximity_circle.ui;
 
 import brain.starling.StarlingLayer;
-import mods.proximity_circle.FloorRuntime;
 import mods.proximity_circle.Ring;
 import openfl.display.Graphics;
 import openfl.display.Shape;
@@ -24,7 +23,7 @@ private class ZoneSlice {
 	}
 }
 
-/** Etched-mineral floor proximity rings on Starling layer 12 (with OpenFL fallback), dirty-bit patched from `FloorRuntime`. */
+/** Etched-mineral floor proximity rings on Starling layer 12 (with OpenFL fallback), driven directly by `Array<Hazard>`. */
 class Circles {
 	static final INK_ALPHA_ACTIVE:Float = 0.58; static final INK_ALPHA_CLEARED:Float = 0.18;
 	static final PULSE_INSIDE_RAD:Float = 0.0094248; static final PULSE_ACTIVE_RAD:Float = 0.0075398;
@@ -47,87 +46,83 @@ class Circles {
 		if (starlingRoot != null) { if (starlingRoot.parent != null) starlingRoot.removeFromParent(true); starlingRoot = null; }
 	}
 
-	public function build(runtime:FloorRuntime, starlingLayer:Null<StarlingLayer>):Void {
+	public function build(hazards:Array<Hazard>, ringCount:Int, starlingLayer:Null<StarlingLayer>):Void {
 		clear();
-		if (runtime.ringCount == 0) return;
-		if (starlingLayer != null) { buildStarling(runtime, starlingLayer); return; }
-		usingOpenFL = true; buildOpenFL(runtime);
+		if (ringCount == 0) return;
+		if (starlingLayer != null) { buildStarling(hazards, ringCount, starlingLayer); return; }
+		usingOpenFL = true; buildOpenFL(hazards, ringCount);
 	}
 
-	public function syncStates(nowMs:Int, runtime:FloorRuntime):Void {
+	public function syncStates(nowMs:Int, hazards:Array<Hazard>, ringCount:Int, dirty:Bool):Void {
 		if (!isVisible) return;
-		var needsPatch = runtime.hasDirty(FloorRuntime.DIRTY_FLOOR | FloorRuntime.DIRTY_RINGS);
 		if (starlingRoot != null) {
 			if (starlingRoot.parent == null) { starlingRoot = null; activeGlowBatch = null; slices.resize(0); return; }
-			if (needsPatch) { patchStarlingStates(runtime); runtime.clearDirty(FloorRuntime.DIRTY_RINGS); }
+			if (dirty) patchStarlingStates(hazards, ringCount);
 			if (activeGlowBatch != null && activeGlowBatch.visible) activeGlowBatch.alpha = 0.40 + 0.60 * (0.5 + 0.5 * Math.sin(nowMs * activePulseRad));
 			return;
 		}
-		if (usingOpenFL && runtime.ringCount > 0 && needsPatch) { buildOpenFL(runtime); runtime.clearDirty(FloorRuntime.DIRTY_RINGS); }
+		if (usingOpenFL && ringCount > 0 && dirty) buildOpenFL(hazards, ringCount);
 	}
 
-	function buildStarling(runtime:FloorRuntime, layer:StarlingLayer):Void {
-		var count = runtime.ringCount; var pat = dashScratch;
+	function buildStarling(hazards:Array<Hazard>, count:Int, layer:StarlingLayer):Void {
+		var pat = dashScratch;
 		var root = new Sprite(); root.touchable = false; root.visible = isVisible;
 		var glow = newBatch(256); glow.visible = false; root.addChild(glow); activeGlowBatch = glow;
 		var batch = newBatch(count * 96); var quad = new Quad(1, 1, 0xFFFFFF); quad.setStyle(new MeshStyle(), false);
-		slices.resize(0); for (i in 0...count) slices.push(new ZoneSlice(Tiers.of(runtime.heffect[i]), batch));
+		slices.resize(0); for (i in 0...count) slices.push(new ZoneSlice(Tiers.of(hazards[i].effect), batch));
 
 		for (i in 0...count) { // Pass 1: Inward radial wash slots
-			var s:ZoneSlice = slices[i]; var tier = s.tier;
-			if (tier.washWidth <= 0.0) continue;
-			var r = runtime.hradius[i]; DashPattern.fill(r, tier.pitch, tier.fraction, pat);
+			var s:ZoneSlice = slices[i]; var tier = s.tier; if (tier.washWidth <= 0.0) continue;
+			var z:Hazard = hazards[i]; DashPattern.fill(z.radius, tier.pitch, tier.fraction, pat);
 			batch = ensureCapacity(root, batch, quad, pat.count); var v0 = batch.numVertices;
 			setQuadSplit(quad, Tiers.COLOR_ACTIVE, 0.0, Tiers.COLOR_ACTIVE, 0.0);
-			emitStrip(batch, quad, runtime.hx[i], runtime.hy[i], Math.max(0.0, r - tier.washWidth), r, pat.count);
+			emitStrip(batch, quad, z.x, z.y, Math.max(0.0, z.radius - tier.washWidth), z.radius, pat.count);
 			s.wash = new VertexRange(batch, v0, batch.numVertices - v0);
 		}
 		for (pass in 0...2) { // Passes 2 & 3: Warm charcoal under-stroke, then mineral cores
 			var isCasing = pass == 0;
 			for (i in 0...count) {
-				var s:ZoneSlice = slices[i]; var tier = s.tier;
-				var cx = runtime.hx[i]; var cy = runtime.hy[i]; var r = runtime.hradius[i];
-				DashPattern.fill(r, tier.pitch, tier.fraction, pat);
-				var dots = companionCount(tier.kind, (runtime.hflags[i] & FloorRuntime.HF_ALL_HERO) != 0, r, pat.count);
+				var s:ZoneSlice = slices[i]; var tier = s.tier; var z:Hazard = hazards[i];
+				DashPattern.fill(z.radius, tier.pitch, tier.fraction, pat);
+				var dots = companionCount(tier.kind, z.has(Hazard.HF_ALL_HERO), z.radius, pat.count);
 				batch = ensureCapacity(root, batch, quad, pat.count * ARC_STEPS + dots * 2 + (isCasing ? tier.teethCount : 0));
 				var v0 = batch.numVertices;
 				var col = isCasing ? Tiers.COLOR_INK : tier.color; var alp = isCasing ? tier.inkAlpha : tier.coreAlpha;
 				setQuadSplit(quad, col, alp, col, alp);
 				var pad = 0.0;
-				if (isCasing) { var maxP = pat.step * (1.0 - tier.fraction) * 0.36; pad = ((tier.inkWidth - tier.coreWidth) * 0.5) / r; if (pad > maxP) pad = maxP; }
+				if (isCasing) { var maxP = pat.step * (1.0 - tier.fraction) * 0.36; pad = ((tier.inkWidth - tier.coreWidth) * 0.5) / z.radius; if (pad > maxP) pad = maxP; }
 				var w = isCasing ? tier.inkWidth : tier.coreWidth;
-				for (d in 0...pat.count) { var a = d * pat.step; emitTaperedArc(batch, quad, cx, cy, r, w, a - pad, a + pat.sweep + pad); }
-				if (dots > 0) emitCompanionDots(batch, quad, cx, cy, r, pat.count, dots, isCasing ? (s.isBoss ? 3.2 : 3.6) : (s.isBoss ? 1.2 : 1.5),
-					isCasing ? (s.isBoss ? 0.42 : 0.16) : (s.isBoss ? 0.36 : 0.11), s.isBoss ? 5.0 : (r < 48.0 ? 5.5 : 7.5));
-				if (isCasing && tier.teethCount > 0) emitTeeth(batch, quad, cx, cy, r, tier.coreWidth, tier.teethCount, tier.teethDepth + 1.8, true);
+				for (d in 0...pat.count) { var a = d * pat.step; emitTaperedArc(batch, quad, z.x, z.y, z.radius, w, a - pad, a + pat.sweep + pad); }
+				if (dots > 0) emitCompanionDots(batch, quad, z.x, z.y, z.radius, pat.count, dots, isCasing ? (s.isBoss ? 3.2 : 3.6) : (s.isBoss ? 1.2 : 1.5),
+					isCasing ? (s.isBoss ? 0.42 : 0.16) : (s.isBoss ? 0.36 : 0.11), s.isBoss ? 5.0 : (z.radius < 48.0 ? 5.5 : 7.5));
+				if (isCasing && tier.teethCount > 0) emitTeeth(batch, quad, z.x, z.y, z.radius, tier.coreWidth, tier.teethCount, tier.teethDepth + 1.8, true);
 				var range = new VertexRange(batch, v0, batch.numVertices - v0);
 				if (isCasing) s.casing = range else s.core = range;
 			}
 		}
 		for (i in 0...count) { // Pass 4: Cardinal inward ticks
-			var s:ZoneSlice = slices[i]; var tier = s.tier;
-			if (tier.teethCount <= 0) continue;
-			batch = ensureCapacity(root, batch, quad, tier.teethCount); var v0 = batch.numVertices;
+			var s:ZoneSlice = slices[i]; var tier = s.tier; if (tier.teethCount <= 0) continue;
+			var z:Hazard = hazards[i]; batch = ensureCapacity(root, batch, quad, tier.teethCount); var v0 = batch.numVertices;
 			setQuadSplit(quad, tier.accentColor, tier.accentAlpha, tier.accentColor, tier.accentAlpha);
-			emitTeeth(batch, quad, runtime.hx[i], runtime.hy[i], runtime.hradius[i], tier.coreWidth, tier.teethCount, tier.teethDepth, false);
+			emitTeeth(batch, quad, z.x, z.y, z.radius, tier.coreWidth, tier.teethCount, tier.teethDepth, false);
 			s.accents = new VertexRange(batch, v0, batch.numVertices - v0);
 		}
 		if (batch.numVertices > 0) root.addChild(batch);
 		quad.dispose(); layer.addChild(root); starlingRoot = root;
 	}
 
-	function patchStarlingStates(runtime:FloorRuntime):Void {
-		var count = slices.length < runtime.ringCount ? slices.length : runtime.ringCount;
+	function patchStarlingStates(hazards:Array<Hazard>, ringCount:Int):Void {
+		var count = slices.length < ringCount ? slices.length : ringCount;
 		var anyActive = false; var anyInside = false;
 		for (i in 0...count) {
-			var s:ZoneSlice = slices[i]; var tier = s.tier; var st = runtime.hstatus[i];
-			var inside = st == FloorRuntime.STATUS_ARMED && runtime.isRingInside(i);
+			var s:ZoneSlice = slices[i]; var tier = s.tier; var z:Hazard = hazards[i];
+			var st = z.status; var inside = st == Hazard.STATUS_ARMED && z.inside;
 			var packed = (st << 1) | (inside ? 1 : 0);
-			if (st == FloorRuntime.STATUS_ACTIVE || inside) { anyActive = true; if (inside) anyInside = true; }
+			if (st == Hazard.STATUS_ACTIVE || inside) { anyActive = true; if (inside) anyInside = true; }
 			if (packed == s.lastState) continue;
 			s.lastState = packed;
-			if (st == FloorRuntime.STATUS_CLEARED) applySliceColors(s, INK_ALPHA_CLEARED, Tiers.COLOR_CLEARED, 0.24, Tiers.COLOR_CLEARED, 0.0, Tiers.COLOR_CLEARED, 0.0);
-			else if (st == FloorRuntime.STATUS_ACTIVE) applySliceColors(s, INK_ALPHA_ACTIVE, Tiers.COLOR_ACTIVE, 0.90, Tiers.COLOR_ACTIVE, 0.10, Tiers.COLOR_BOSS_ACCENT, 0.92);
+			if (st == Hazard.STATUS_CLEARED) applySliceColors(s, INK_ALPHA_CLEARED, Tiers.COLOR_CLEARED, 0.24, Tiers.COLOR_CLEARED, 0.0, Tiers.COLOR_CLEARED, 0.0);
+			else if (st == Hazard.STATUS_ACTIVE) applySliceColors(s, INK_ALPHA_ACTIVE, Tiers.COLOR_ACTIVE, 0.90, Tiers.COLOR_ACTIVE, 0.10, Tiers.COLOR_BOSS_ACCENT, 0.92);
 			else if (inside) applySliceColors(s, INK_ALPHA_ACTIVE, Tiers.COLOR_INSIDE, 0.88, Tiers.COLOR_INSIDE, 0.09, s.isBoss ? Tiers.COLOR_BOSS_ACCENT : Tiers.COLOR_INSIDE, 0.90);
 			else applySliceColors(s, tier.inkAlpha, tier.color, tier.coreAlpha, Tiers.COLOR_ACTIVE, 0.0, tier.accentColor, tier.accentAlpha);
 		}
@@ -137,13 +132,13 @@ class Circles {
 		activePulseRad = anyInside ? PULSE_INSIDE_RAD : PULSE_ACTIVE_RAD;
 		var quad = new Quad(1, 1, 0xFFFFFF); quad.setStyle(new MeshStyle(), false);
 		for (i in 0...count) {
-			var st = runtime.hstatus[i]; var inside = st == FloorRuntime.STATUS_ARMED && runtime.isRingInside(i);
-			if (st != FloorRuntime.STATUS_ACTIVE && !inside) continue;
-			var r = runtime.hradius[i]; var segs = Std.int(Math.max(16, Math.min(48, Math.round(r * 0.32))));
+			var z:Hazard = hazards[i]; var st = z.status; var inside = st == Hazard.STATUS_ARMED && z.inside;
+			if (st != Hazard.STATUS_ACTIVE && !inside) continue;
+			var segs = Std.int(Math.max(16, Math.min(48, Math.round(z.radius * 0.32))));
 			if (!activeGlowBatch.canAddMesh(quad, segs * 8)) break;
-			var col = st == FloorRuntime.STATUS_ACTIVE ? Tiers.COLOR_ACTIVE : Tiers.COLOR_INSIDE;
-			setQuadSplit(quad, col, 0.24, col, 0.0); emitStrip(activeGlowBatch, quad, runtime.hx[i], runtime.hy[i], Math.max(0.0, r - 10.0), r, segs);
-			setQuadSplit(quad, col, 0.0, col, 0.24); emitStrip(activeGlowBatch, quad, runtime.hx[i], runtime.hy[i], r, r + 7.0, segs);
+			var col = st == Hazard.STATUS_ACTIVE ? Tiers.COLOR_ACTIVE : Tiers.COLOR_INSIDE;
+			setQuadSplit(quad, col, 0.24, col, 0.0); emitStrip(activeGlowBatch, quad, z.x, z.y, Math.max(0.0, z.radius - 10.0), z.radius, segs);
+			setQuadSplit(quad, col, 0.0, col, 0.24); emitStrip(activeGlowBatch, quad, z.x, z.y, z.radius, z.radius + 7.0, segs);
 		}
 		quad.dispose(); activeGlowBatch.visible = activeGlowBatch.numVertices > 0;
 	}
@@ -239,15 +234,14 @@ class Circles {
 		}
 	}
 
-	function buildOpenFL(runtime:FloorRuntime):Void {
+	function buildOpenFL(hazards:Array<Hazard>, count:Int):Void {
 		var g = shape.graphics; g.clear(); shape.visible = isVisible; var pat = dashScratch;
-		for (i in 0...runtime.ringCount) {
-			var st = runtime.hstatus[i]; var cleared = st == FloorRuntime.STATUS_CLEARED; var active = st == FloorRuntime.STATUS_ACTIVE;
-			var tier = Tiers.of(runtime.heffect[i]); var cx = runtime.hx[i]; var cy = runtime.hy[i]; var r = runtime.hradius[i];
-			DashPattern.fill(r, tier.pitch, tier.fraction, pat);
-			g.lineStyle(tier.inkWidth, Tiers.COLOR_INK, cleared ? INK_ALPHA_CLEARED : tier.inkAlpha); drawOpenFLPattern(g, cx, cy, r, pat);
+		for (i in 0...count) {
+			var z:Hazard = hazards[i]; var cleared = z.status == Hazard.STATUS_CLEARED; var active = z.status == Hazard.STATUS_ACTIVE;
+			var tier = Tiers.of(z.effect); DashPattern.fill(z.radius, tier.pitch, tier.fraction, pat);
+			g.lineStyle(tier.inkWidth, Tiers.COLOR_INK, cleared ? INK_ALPHA_CLEARED : tier.inkAlpha); drawOpenFLPattern(g, z.x, z.y, z.radius, pat);
 			g.lineStyle(tier.coreWidth, cleared ? Tiers.COLOR_CLEARED : (active ? Tiers.COLOR_ACTIVE : tier.color), cleared ? 0.24 : (active ? 0.90 : tier.coreAlpha));
-			drawOpenFLPattern(g, cx, cy, r, pat);
+			drawOpenFLPattern(g, z.x, z.y, z.radius, pat);
 		}
 	}
 
